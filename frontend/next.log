@@ -1,0 +1,12 @@
+nohup: 忽略输入
+
+> vcf@0.1.0 start
+> next start
+
+   ▲ Next.js 15.2.4
+   - Local:        http://localhost:3000
+   - Network:      http://10.87.235.42:3000
+
+ ✓ Starting...
+ ✓ Ready in 405ms
+Killed
