@@ -227,7 +227,7 @@ async def asr_process(websocket: WebSocket, token: str):
 
             # 苏轼大模型生成回答
             try:
-                print(f"llm开始生成:{datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}")
+                #print(f"llm开始生成:{datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}")
                 tts_id.value = 1
                 _tts_id = tts_id.value
 

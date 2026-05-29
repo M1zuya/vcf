@@ -66,7 +66,7 @@ def inference(data_queue, result_queue):
                                 
                                 # 标记首帧已处理
                                 if first_chunk:
-                                    #print(f'📦 放入result_queue: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
+                                    print(f'sentence_id 放入result_queue: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
                                     first_chunk = False
                                 
                             except json.JSONDecodeError as e:
@@ -81,8 +81,8 @@ def inference(data_queue, result_queue):
         finally:
             session.close()
             # sentence_id == 0 表示静音片段，不打印
-            if sentence_id != 0:
-                print(f"处理完成 TTS ID {tts_id}")
+            # if sentence_id != 0:
+            #     print(f"处理完成 TTS ID {tts_id}")
 
 
 if __name__ == '__main__':

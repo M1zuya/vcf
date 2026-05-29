@@ -22,3 +22,40 @@ wav2lip384x384/
 # Python
 __pycache__/
 *.pyc
+
+# 不需要跟踪的目录
+Confucius4-TTS/
+Qwen3-TTS-Model/
+Qwen3-TTS/
+TTS/
+exp/
+fish-speech/
+fix-react2shell-next/
+frontend.zip
+index-tts/
+minimind-o/
+models/
+pre/
+reference/
+
+# 忽略模型文件和大型外部项目
+Confucius4-TTS/
+Qwen3-TTS/
+Qwen3-TTS-Model/
+TTS/
+exp/
+fish-speech/
+fix-react2shell-next/
+frontend.zip
+index-tts/
+minimind-o/
+models/
+pre/
+reference/
+
+# 忽略常见的临时文件和缓存
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+*.log
