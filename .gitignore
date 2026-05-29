@@ -1,0 +1,24 @@
+# 模型文件
+*.pth
+*.onnx
+*.safetensors
+*.bin
+*.pt
+*.ckpt
+*.h5
+
+# 模型目录
+pretrained_models/
+CosyVoice/
+GPT-SoVITS/
+OmniVoice/
+wav2lip384x384/
+
+# 音频文件
+*.wav
+*.mp3
+*.mp4
+
+# Python
+__pycache__/
+*.pyc
