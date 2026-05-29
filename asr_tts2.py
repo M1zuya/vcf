@@ -2,7 +2,7 @@ import os
 import re
 import sys
 import time
-
+这是修改
 _VCF_ROOT = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("VCF_PROJECT_ROOT", _VCF_ROOT)
 
