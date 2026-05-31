@@ -11,7 +11,7 @@ import time
 
 # 设置 TTS 引擎（如果未设置环境变量）
 if 'TTS_ENGINE' not in os.environ:
-    os.environ['TTS_ENGINE'] = 'xtts'  # 默认使用 XTTS-v2
+    os.environ['TTS_ENGINE'] = 'fish-s2'  # 默认使用 Fish Speech S2 Pro
 if 'TTS_DEVICE' not in os.environ:
     os.environ['TTS_DEVICE'] = 'cuda:3'
 
@@ -316,10 +316,10 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
     print("=" * 60)
     
     # ==============================================
-    # 在子进程里预热 TTS模型（真流式 + 音色克隆）
+    # 在子进程里预热 TTS模型（Fish Speech S2 Pro 流式 + 音色克隆）
     # ==============================================
     print("=" * 60)
-    print(f"子进程正在预热 {TTS_ENGINE.upper()} TTS模型（真流式 + 音色克隆）...")
+    print(f"子进程正在预热 {TTS_ENGINE.upper()} TTS模型（流式 + 音色克隆）...")
     print("=" * 60)
     try:
         custom_voice_path = "/home/houkunchi/project/vcf/reference/zhongli_reference.wav"
@@ -336,7 +336,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
         start_time = time.time()
         for sr, audio_chunk in unified_stream_tts(warmup_text):
             first_chunk_time = time.time() - start_time
-            print(f"首包: {first_chunk_time:.3f}s, 音频块长度: {len(audio_chunk)}")
+            print(f"首包: {first_chunk_time:.3f}s, 音频块长度: {len(audio_chunk)}, 采样率: {sr}")
             break
         warmup_time = time.time() - start_time
         print(f"{TTS_ENGINE.upper()} TTS预热完成！耗时: {warmup_time:.2f}秒")
@@ -506,16 +506,17 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
         print("TTS线程初始化...")
         tts_start_time = time.time()
         try:
-            prepare_tts_worker()
+            #prepare_tts_worker()
             warmup_time = time.time() - tts_start_time
             print(f"{TTS_ENGINE.upper()} TTS初始化完成！耗时: {warmup_time:.2f}秒")
             
+            # Fish Speech S2 额外预热：生成一句话确保缓存就绪
             warmup_text = "我是钟离，岩王帝君的契约之约。"
             warmup_start = time.time()
             n = 0
             for sr, audio_chunk in unified_stream_tts(warmup_text):
                 if n == 0:
-                    print(f'子进程{TTS_ENGINE.upper()}首包实测: {(time.time()-warmup_start)*1000:.0f}ms')
+                    print(f'子进程{TTS_ENGINE.upper()}首包实测: {(time.time()-warmup_start)*1000:.0f}ms, 采样率: {sr}')
                 n += 1
                 if n >= 3:
                     break
@@ -532,7 +533,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                 #print(f'取到{sentence}')
                 
                 tts_start_time = time.time()
-                sr = 22050
+                sr = 44100  # Fish Speech S2 codec 默认采样率
                 first_chunk = True
                 chunk_index = 1
                 audio_buffer = []  # 累积 PCM，避免过短音频发送到 Wav2Lip

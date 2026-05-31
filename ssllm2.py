@@ -214,7 +214,7 @@ async def chat_with_stream(
                                         if chunk_text:
                                             full_response.append(chunk_text)
                                             for ret in chunk_text:
-                                                print(f"{ret}")
+                                                #print(f"{ret}")
                                                 yield ret
                                         if finish_reason:
                                             is_done = True
