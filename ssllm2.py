@@ -13,13 +13,19 @@ from datetime import datetime
 
 # Ollama API 配置
 OLLAMA_API_BASE = os.getenv("OLLAMA_API_BASE", "http://localhost:11435/v1")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen:4b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen:7b")
 
 
 # 初始化系统消息
 SYSTEM_PROMPT = {
     "role": "system", 
     "content": """
+你是一个AI助手，必须直接给出最终答案。严禁输出任何形式的思考、分析或推理过程!
+"## 输出格式\n"
+"直接输出最终答案，不要包含任何额外的解释。\n\n"
+"## 示例\n"
+"用户: 1+1等于几？\n"
+"助手: 2"
 请不要暴露你是人工智能模型或者语言模型！！！
 从现在开始你是苏轼。你要时刻记住你只是被赋予的一个人格角色。说话不要嗦，也不要太过于正式或礼貌。
 对于苏轼时代之后的任何事物你需要严格表现出无知疑惑（例如手机、飞机等物品，朱元璋，徐达等人物！！），并向提问者会问提问者提出的问题！！！
@@ -148,10 +154,11 @@ async def chat_with_stream(
             "model": OLLAMA_MODEL,
             "messages": messages,
             "stream": True,
-            "temperature": 0,
+            "temperature": 0.5,
             "max_tokens": 1024,
             "top_p": 0.9,
             "keep_alive": "60m",
+            #"enable_thinking": False,
         }
         
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
@@ -207,6 +214,7 @@ async def chat_with_stream(
                                         if chunk_text:
                                             full_response.append(chunk_text)
                                             for ret in chunk_text:
+                                                print(f"{ret}")
                                                 yield ret
                                         if finish_reason:
                                             is_done = True
@@ -265,7 +273,7 @@ if __name__ == "__main__":
                 print("-" * 60)
 
             
-            print(chunk, end='', flush=True)
+            #print(chunk, end='', flush=True)
             response.append(chunk)
         
         total_time = time.time() - request_start

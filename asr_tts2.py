@@ -1,14 +1,13 @@
 import os
+# 在导入任何模块之前就禁用flash-attn
+os.environ['FLASH_ATTENTION_DISABLE'] = '1'
+os.environ['TRANSFORMERS_NO_FLASH_ATTENTION'] = '1'
+
 import re
 import sys
 import time
-这是修改
 _VCF_ROOT = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("VCF_PROJECT_ROOT", _VCF_ROOT)
-
-_COSYVOICE_DIR = os.path.join(_VCF_ROOT, "CosyVoice")
-sys.path.insert(0, os.path.join(_COSYVOICE_DIR, "third_party", "Matcha-TTS"))
-sys.path.insert(0, _COSYVOICE_DIR)
 
 import numpy as np
 import scipy.signal as sps
@@ -24,19 +23,14 @@ CUDA_AVAILABLE = torch.cuda.is_available()
 ASR_DEVICE = os.environ.get("ASR_DEVICE", "cuda:4" if CUDA_AVAILABLE else "cpu")
 TTS_DEVICE = os.environ.get("TTS_DEVICE", "cuda:3" if CUDA_AVAILABLE else "cpu")
 
-REFERENCE_AUDIO_PATH = os.environ.get(
-    "COSYVOICE_REF_AUDIO",
-    os.path.join(_VCF_ROOT, "reference", "zhongli_reference.wav"),
+REFERENCE_AUDIO_PATH = os.environ.get("TTS_REF_AUDIO", "").strip() or os.path.join(
+    _VCF_ROOT, "reference", "zhongli_reference.wav"
 )
-REFERENCE_TEXT = "你我既有契约之交，那么凡在契约范围内的事都可同我商量。"
-CLONE_SPK_ID = "zhongli_clone"
 
-_COSYVOICE_MODEL_DIR = os.path.join(_COSYVOICE_DIR, "pretrained_models", "CosyVoice-300M-SFT")
+# TTS 引擎: XTTS-v2
+TTS_ENGINE = "xtts"
 
-# TTS 引擎选择: 'cosyvoice' 或 'xtts'
-TTS_ENGINE = os.environ.get("TTS_ENGINE", "xtts")  # 默认使用 XTTS-v2
-
-_cosyvoice = None
+# 全局模型对象
 _xtts_model = None
 _asr_model = None
 _tts_ready = False
@@ -103,93 +97,44 @@ def _init_xtts():
     
     print("  [2] CUDA kernel 预热...")
     # 预热：生成短音频
-    _xtts_model.tts_to_file(
-        text="测试",
-        speaker_wav=REFERENCE_AUDIO_PATH,
-        language="zh-cn",
-        file_path="/tmp/xtts_warmup.wav"
-    )
-    if TTS_DEVICE != "cpu" and torch.cuda.is_available():
-        torch.cuda.synchronize()
-    print("  [2] CUDA kernel 预热完成")
+    if not REFERENCE_AUDIO_PATH or not os.path.exists(REFERENCE_AUDIO_PATH):
+        print(f"  [2] ⚠ 参考音频不可用({REFERENCE_AUDIO_PATH})，跳过预热")
+    else:
+        try:
+            _xtts_model.tts_to_file(
+                text="测试",
+                speaker_wav=REFERENCE_AUDIO_PATH,
+                language="zh-cn",
+                file_path="/tmp/xtts_warmup.wav"
+            )
+            if TTS_DEVICE != "cpu" and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            print("  [2] CUDA kernel 预热完成")
+        except Exception as e:
+            print(f"  [2] ⚠ 预热跳过: {e}")
     
     print("=== XTTS-v2 初始化完成 ===\n")
 
 
-def _init_cosyvoice():
-    global _cosyvoice
-
-    if _cosyvoice is not None:
-        return
-
-    print("\n=== 初始化 CosyVoice (真流式 TTS) ===")
-    print(f"  TTS 设备: {TTS_DEVICE}")
-    print(f"  模型目录: {_COSYVOICE_MODEL_DIR}")
-    print(f"  参考音频: {REFERENCE_AUDIO_PATH}")
-
-    from cosyvoice.cli.cosyvoice import AutoModel
-
-    print("  [1] 加载 CosyVoice 模型 (FP16)...")
-    _cosyvoice = AutoModel(model_dir=_COSYVOICE_MODEL_DIR, fp16=True)
-    print(f"    采样率: {_cosyvoice.sample_rate}Hz")
-    print(f"    预置说话人: {_cosyvoice.list_available_spks()}")
-
-    print("  [2] 注册参考音频声纹...")
-    success = _cosyvoice.add_zero_shot_spk(REFERENCE_TEXT, REFERENCE_AUDIO_PATH, CLONE_SPK_ID)
-    if success:
-        print(f"    音色 '{CLONE_SPK_ID}' 注册成功")
-    else:
-        raise RuntimeError("参考音频声纹注册失败")
-
-    print("  [3] 调整流式分块参数...")
-    m = _cosyvoice.model
-    m.mel_cache_len = 8
-    m.source_cache_len = int(m.mel_cache_len * 256)
-    m.speech_window = np.hamming(2 * m.source_cache_len)
-    m.token_min_hop_len = 5
-    m.token_max_hop_len = 30
-    m.stream_scale_factor = 1.5
-    print(f"    mel_cache_len: {20} -> {m.mel_cache_len}")
-    print(f"    source_cache_len: {5120} -> {m.source_cache_len}")
-    print(f"    token_min_hop_len: {100} -> {m.token_min_hop_len}")
-
-    print("  [4] CUDA kernel 预热...")
-    list(_cosyvoice.inference_zero_shot(
-        "测试预热", REFERENCE_TEXT, REFERENCE_AUDIO_PATH, CLONE_SPK_ID, stream=False
-    ))
-    if TTS_DEVICE != "cpu" and torch.cuda.is_available():
-        torch.cuda.synchronize()
-    print("  [4] CUDA kernel 预热完成")
-
-    print("=== CosyVoice 初始化完成 ===\n")
-
-
 def warmup_tts_for_serve(ref_audio: str | None = None) -> None:
-    global REFERENCE_AUDIO_PATH, _tts_ready, _cosyvoice, _xtts_model
+    global REFERENCE_AUDIO_PATH, _tts_ready, _xtts_model
 
     if _tts_ready:
         print("TTS 已预热，跳过重复预热")
         return
 
     _tts_ready = False
-    _cosyvoice = None
     _xtts_model = None
 
     if ref_audio:
         REFERENCE_AUDIO_PATH = ref_audio
 
     print("=" * 60)
-    print(f"TTS 预热（引擎: {TTS_ENGINE}）")
+    print("TTS 预热（引擎: XTTS-v2）")
     print("=" * 60)
 
     t0 = time.perf_counter()
-    
-    # 根据配置的引擎初始化
-    if TTS_ENGINE == "xtts":
-        _init_xtts()
-    else:
-        _init_cosyvoice()
-
+    _init_xtts()
     _warmup_resample()
     _tts_ready = True
     print(f"预热完成，总耗时 {time.perf_counter() - t0:.2f}s")
@@ -290,78 +235,68 @@ def _split_text_for_streaming(text: str, max_chunk_chars: int = 15):
     return chunks
 
 def _xtts_stream_tts(text: str):
+    """XTTS-v2 流式 TTS - 首句前3字先行，后续整句输出"""
     global d_xtts_first_sentence_done
     if not _tts_ready or _xtts_model is None:
         raise RuntimeError("TTS 未预热")
-    
+
     try:
         if not d_xtts_first_sentence_done:
-            # 第一次调用：特殊分割
             if len(text) > 3:
                 first_chunk = text[:3]
                 remaining = text[3:]
-                # 第一个块：前3字
-                wav1 = _xtts_model.tts(text=first_chunk, speaker_wav=REFERENCE_AUDIO_PATH, language="zh-cn")
-                audio1 = np.array(wav1, dtype=np.float32) if not isinstance(wav1, np.ndarray) else wav1
+                print(f"  [XTTS] 首句先行: '{first_chunk}' (3字)")
+
+                wav1 = _xtts_model.tts(
+                    text=first_chunk,
+                    speaker_wav=REFERENCE_AUDIO_PATH,
+                    language="zh-cn",
+                )
+                audio1 = np.array(wav1, dtype=np.float32) if not isinstance(wav1, np.ndarray) else wav1.astype(np.float32)
                 yield _TTS_SAMPLE_RATE, audio1
-                # 剩余部分：整句生成（不拆分小块）
+
                 if remaining:
-                    wav2 = _xtts_model.tts(text=remaining, speaker_wav=REFERENCE_AUDIO_PATH, language="zh-cn")
-                    audio2 = np.array(wav2, dtype=np.float32) if not isinstance(wav2, np.ndarray) else wav2
+                    print(f"  [XTTS] 剩余: {len(remaining)}字")
+                    wav2 = _xtts_model.tts(
+                        text=remaining,
+                        speaker_wav=REFERENCE_AUDIO_PATH,
+                        language="zh-cn",
+                    )
+                    audio2 = np.array(wav2, dtype=np.float32) if not isinstance(wav2, np.ndarray) else wav2.astype(np.float32)
                     yield _TTS_SAMPLE_RATE, audio2
             else:
-                # 整句生成
-                wav = _xtts_model.tts(text=text, speaker_wav=REFERENCE_AUDIO_PATH, language="zh-cn")
-                audio = np.array(wav, dtype=np.float32) if not isinstance(wav, np.ndarray) else wav
+                print(f"  [XTTS] 短句: '{text}'")
+                wav = _xtts_model.tts(
+                    text=text,
+                    speaker_wav=REFERENCE_AUDIO_PATH,
+                    language="zh-cn",
+                )
+                audio = np.array(wav, dtype=np.float32) if not isinstance(wav, np.ndarray) else wav.astype(np.float32)
                 yield _TTS_SAMPLE_RATE, audio
+
             d_xtts_first_sentence_done = True
         else:
-            # 后续句子：整句生成
-            wav = _xtts_model.tts(text=text, speaker_wav=REFERENCE_AUDIO_PATH, language="zh-cn")
-            audio = np.array(wav, dtype=np.float32) if not isinstance(wav, np.ndarray) else wav
+            print(f"  [XTTS] 后续: {len(text)}字")
+            wav = _xtts_model.tts(
+                text=text,
+                speaker_wav=REFERENCE_AUDIO_PATH,
+                language="zh-cn",
+            )
+            audio = np.array(wav, dtype=np.float32) if not isinstance(wav, np.ndarray) else wav.astype(np.float32)
             yield _TTS_SAMPLE_RATE, audio
+
     except Exception as e:
-        print(f"XTTS 生成错误: {e}")
+        print(f"❌ XTTS 生成错误: {e}")
+        import traceback
+        traceback.print_exc()
         raise
 
 
-def _cosyvoice_stream_tts(text: str):
+def unified_stream_tts(text: str, spk_id: str | None = None):
+    """统一的流式 TTS 接口"""
     if not _tts_ready:
         raise RuntimeError("TTS 未预热")
-
-    import cosyvoice.cli.model as _model_module
-    _real_sleep = _model_module.time.sleep
-
-    def _fast_poll(_s):
-        return _real_sleep(_s * 0.2)
-
-    _model_module.time.sleep = _fast_poll
-    try:
-        for result in _cosyvoice.inference_zero_shot(
-            text, REFERENCE_TEXT, REFERENCE_AUDIO_PATH, CLONE_SPK_ID, stream=True
-        ):
-            audio = result['tts_speech']
-            if audio.ndim == 2 and audio.shape[0] == 1:
-                audio = audio.squeeze(0)
-            audio = audio.cpu().numpy()
-            if audio.ndim > 1:
-                audio = audio.squeeze()
-            if audio.dtype != np.float32:
-                audio = audio.astype(np.float32)
-            yield _cosyvoice.sample_rate, audio
-    finally:
-        _model_module.time.sleep = _real_sleep
-
-
-def unified_stream_tts(text: str):
-    """统一的流式 TTS 接口，根据配置选择引擎"""
-    if not _tts_ready:
-        raise RuntimeError("TTS 未预热")
-    
-    if TTS_ENGINE == "xtts":
-        yield from _xtts_stream_tts(text)
-    else:
-        yield from _cosyvoice_stream_tts(text)
+    yield from _xtts_stream_tts(text)
 
 
 def unified_tts(text: str):
