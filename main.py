@@ -13,11 +13,11 @@ import time
 if 'TTS_ENGINE' not in os.environ:
     os.environ['TTS_ENGINE'] = 'fish-s2'  # 默认使用 Fish Speech S2 Pro
 if 'TTS_DEVICE' not in os.environ:
-    os.environ['TTS_DEVICE'] = 'cuda:3'
+    os.environ['TTS_DEVICE'] = 'cuda:5'
 
+# 先设置环境变量，再导入依赖模块
 from fastapi import FastAPI, WebSocket
 import uvicorn
-from asr_tts2 import asr, unified_stream_tts, warmup_tts_for_serve, prepare_tts_worker, resample_audio_16k, TTS_ENGINE
 from torch.multiprocessing import Process, Queue, Value, set_start_method
 from scipy.io import wavfile
 import numpy as np
@@ -25,12 +25,19 @@ import signal
 import base64
 from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosedError
-from inference_invoker import inference
 from fastapi.middleware.cors import CORSMiddleware
 from torch.multiprocessing import Value, Array
 from pydantic import BaseModel
 import queue
-import ssllm2, asyncio
+import asyncio
+
+# 在导入 asr_tts2 之前确保环境变量已设置
+from asr_tts2 import asr, unified_stream_tts, warmup_tts_for_serve, prepare_tts_worker, resample_audio_16k, TTS_ENGINE
+import ssllm2  # 单独导入，避免 asyncio 导入问题
+from inference_invoker import inference  # 导入推理函数
+
+# 验证 TTS_ENGINE 值
+print(f"TTS_ENGINE 设置为: {TTS_ENGINE}")
 
 # 全局变量初始化
 timestamp_lock = threading.Lock()
@@ -53,7 +60,7 @@ class LengthData(BaseModel):
 
 set_start_method("spawn", force=True)
 
-port = 14001
+port = 14001  # 修改端口，避免与 14001 冲突
 app = FastAPI()
 
 app.add_middleware(
@@ -298,11 +305,11 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
         resp = sync_requests.post(
             "http://localhost:11435/v1/chat/completions",
             json={
-                "model": "qwen:4b",
+                "model": "qwen:7b",
                 "messages": [{"role": "user", "content": "预热"}],
                 "stream": False,
                 "keep_alive": "60m",
-                "max_tokens": 1
+                "max_tokens": 1024
             },
             timeout=30
         )
@@ -449,7 +456,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                 break
             # 处理音频队列中的数据
             if not audio_queue.empty():
-                if result_queue.qsize() < 25 and token_lengths[0] < 50:
+                if data_queue.qsize() == 0 and result_queue.qsize() < 25 and token_lengths[0] < 50:
                 #if data_queue.qsize() == 0 and result_queue.qsize() < 25 and token_lengths[0] < 50:
                     _tts_id, audio, subtitle, raudio, sentence_id, item_timestamp = audio_queue.get()
                     if _tts_id < tts_id.value or item_timestamp < global_timestamp.value:
@@ -465,7 +472,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                     }
                     data_queue.put(data)
                     print(f'音频{_tts_id}_{sentence_id}放入data_queue: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
-                    last_silence_time = time.time()  # 更新静音计时器
+                    last_silence_time = time.time()  # 更新静音计时器 
             else:
                 # if final and text_queue.empty() and data_queue.qsize() == 0 and result_queue.qsize() < 25:
                 # print(f"长度: {token_lengths[0]}")
@@ -498,6 +505,69 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                 # 避免CPU忙等
                 time.sleep(0.01)
 
+    # def put_data_thread(stop_event):
+    #     # 创建静音音频（0.2秒）
+    #     sample_rate = 16000
+    #     duration_seconds = 0.2
+    #     num_samples = int(sample_rate * duration_seconds)
+    #     empty_audio = np.zeros((num_samples, 1), dtype=np.float32)
+
+    #     empty_audio_path = os.path.join(base_dir, 'web_files', "empty_audio.wav")
+    #     os.makedirs(os.path.dirname(empty_audio_path), exist_ok=True)
+    #     wavfile.write(empty_audio_path, sample_rate, empty_audio)
+
+    #     # 关键：记录「上次向 data_queue 放入真实音频」的时间
+    #     last_real_audio_time = time.time()
+    #     silence_interval = 0.15  # 每 150ms 最多补一次静音，避免轰炸
+
+    #     while not stop_event.is_set():
+    #         if not audio_flag.value:
+    #             print('put_data_thread killed by audio_flag')
+    #             break
+
+    #         current_time = time.time()
+
+    #         # 优先处理真实音频
+    #         if not audio_queue.empty():
+    #             if data_queue.qsize() < 25:  # 限制 data_queue 深度
+    #                 _tts_id, audio, subtitle, raudio, sentence_id, item_timestamp = audio_queue.get()
+    #                 if _tts_id < tts_id.value or item_timestamp < global_timestamp.value:
+    #                     print(f'丢弃过期音频 (时间戳 {item_timestamp} < {global_timestamp.value})')
+    #                     continue
+    #                 data = {
+    #                     'tts_id': _tts_id,
+    #                     'audio': audio,
+    #                     'subtitle': subtitle,
+    #                     'audio_origin': raudio,
+    #                     'sentence_id': sentence_id
+    #                 }
+    #                 data_queue.put(data)
+    #                 last_real_audio_time = current_time  # 只有放入真实音频才更新
+    #                 print(f'音频{_tts_id}_{sentence_id}放入data_queue')
+            
+    #         else:
+    #             # 没有真实音频时，根据「距离上次真实音频的时间」决定是否补静音
+    #             time_since_real_audio = current_time - last_real_audio_time
+
+    #             # 条件：data_queue 不满 && TTS 队列也不积压 && 距离上次真实音频已过去足够久
+    #             # 关键：不依赖 text_queue.empty()，而是看 TTS 是否真的追平了
+    #             if (data_queue.qsize() < 25 
+    #                     and result_queue.qsize() < 25
+    #                     and token_lengths[0] < 25
+    #                     and time_since_real_audio >= silence_interval):
+    #                 data = {
+    #                     'tts_id': tts_id.value,
+    #                     'audio': empty_audio_path,
+    #                     'subtitle': '',
+    #                     'audio_origin': empty_audio,
+    #                     'sentence_id': 0
+    #                 }
+    #                 data_queue.put(data)
+    #                 # 补静音后不更新 last_real_audio_time，
+    #                 # 这样会继续补，直到真实音频到来
+    #                 print(f'静音放入data_queue (距上次真实音频 {time_since_real_audio:.2f}s)')
+
+    #         time.sleep(0.01)
     
     def tts_thread(stop_event):
         MIN_WAV2LIP_AUDIO = 0.15  # 降低阈值，从 0.3 改为 0.15 秒
@@ -561,6 +631,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                             os.makedirs(os.path.dirname(chunk_audio_path), exist_ok=True)
                             wavfile.write(chunk_audio_path, 16000, combined)
                             audio_queue.put((_tts_id, chunk_audio_path, sentence, combined, chunk_index, current_timestamp))
+                            print(f'---------------------put audio_queue 时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]} --------------------')
                             chunk_index += 1
                             audio_buffer = []
                             buffered_samples = 0

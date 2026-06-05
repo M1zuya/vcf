@@ -281,6 +281,7 @@ if __name__ == "__main__":
         print(f"回答完成，总长度: {len(response)} 字符")
         print(f"⏱️  总耗时: {total_time*1000:.0f}ms ({total_time:.2f}s)")
         print(f"⚡ 生成速度: {len(response)/total_time:.1f} 字符/秒")
+        print(f"使用模型: {OLLAMA_MODEL}")
         print("=" * 60)
     
     # 运行测试
