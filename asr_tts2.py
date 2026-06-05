@@ -36,6 +36,7 @@ _FISH_SPEECH_ROOT = os.path.join(_VCF_ROOT, "fish-speech")
 if _FISH_SPEECH_ROOT not in sys.path:
     sys.path.insert(0, _FISH_SPEECH_ROOT)
 
+import math
 import numpy as np
 import scipy.signal as sps
 import torch
@@ -68,7 +69,7 @@ if hasattr(_ts, 'add_safe_globals'):
     _ts.add_safe_globals(['numpy.core.multiarray.scalar', 'numpy.dtype', 'numpy.ndarray'])
 
 CUDA_AVAILABLE = torch.cuda.is_available() and not os.environ.get("CUDA_VISIBLE_DEVICES", "") == ""
-ASR_DEVICE = "cuda:4"#os.environ.get("ASR_DEVICE", "cuda:4" if CUDA_AVAILABLE else "cpu")
+ASR_DEVICE = "cuda:4"
 TTS_DEVICE = os.environ.get("TTS_DEVICE", "cuda:5" if CUDA_AVAILABLE else "cpu")
 
 # 参考音频路径（用于音色克隆）
@@ -113,11 +114,13 @@ def reset_xtts_first_sentence_flag():
 
 
 def resample_audio_16k(audio: np.ndarray, sample_rate: int) -> np.ndarray:
-    """将音频重采样到 16kHz"""
+    """将音频重采样到 16kHz（多相滤波，相位连续，无边界电流音）"""
     if sample_rate == 16000:
         return audio
-    n = round(len(audio) * 16000.0 / sample_rate)
-    return sps.resample(audio, n)
+    g = math.gcd(sample_rate, 16000)
+    up = 16000 // g
+    down = sample_rate // g
+    return sps.resample_poly(audio.astype(np.float64), up, down).astype(np.float32)
 
 
 # ============================================================
@@ -594,6 +597,15 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
     DECODE_EVERY_N = 8     # 每 8 chunk 解码一次 codec
     FIRST_CHUNK_THRESHOLD = 2  # 首包只等 2 个 chunk
 
+    # ── 交叉渐变参数 ──
+    # codec 解码帧移不严格对齐 VQ code 边界，硬切会产生电流音。
+    # 每次 yield 时留 OVERLAP 样本作为尾缀，与下一个 chunk 头部做线性交叉渐变。
+    OVERLAP_SAMPLES = 480   # ~10.9ms @44100Hz（约 1 个 codec frame）
+    FADE_OUT = np.linspace(1.0, 0.0, OVERLAP_SAMPLES, dtype=np.float32)
+    FADE_IN = np.linspace(0.0, 1.0, OVERLAP_SAMPLES, dtype=np.float32)
+
+    prev_overlap = None  # 上一个 chunk 的尾部（用于交叉渐变）
+
     try:
         for idx, sentence in enumerate(sentences):
             from fish_speech.models.text2semantic.inference import generate_long_streaming
@@ -648,8 +660,22 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
                     threshold = FIRST_CHUNK_THRESHOLD if is_first_decode else DECODE_EVERY_N
                     if chunks_since_decode >= threshold:
                         full_audio = _s2_codes_to_audio(accumulated_codes)
-                        new_audio = full_audio[total_audio_samples:]
+                        new_audio = full_audio[total_audio_samples:].astype(np.float32)
                         total_audio_samples = len(full_audio)
+
+                        # ── 交叉渐变：与上一个 chunk 尾部做 overlap ──
+                        if prev_overlap is not None and len(new_audio) >= OVERLAP_SAMPLES:
+                            new_audio[:OVERLAP_SAMPLES] = (
+                                prev_overlap * FADE_OUT
+                                + new_audio[:OVERLAP_SAMPLES] * FADE_IN
+                            )
+
+                        # 保存当前 chunk 尾部，用于与下一个 chunk 交叉渐变
+                        if len(new_audio) >= OVERLAP_SAMPLES:
+                            prev_overlap = new_audio[-OVERLAP_SAMPLES:].copy()
+                        else:
+                            prev_overlap = None
+
                         chunks_since_decode = 0
                         is_first_decode = False
                         yield SAMPLE_RATE, new_audio
@@ -657,7 +683,14 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
                 elif response.action == "next":
                     if accumulated_codes is not None and chunks_since_decode > 0:
                         full_audio = _s2_codes_to_audio(accumulated_codes)
-                        new_audio = full_audio[total_audio_samples:]
+                        new_audio = full_audio[total_audio_samples:].astype(np.float32)
+
+                        if prev_overlap is not None and len(new_audio) >= OVERLAP_SAMPLES:
+                            new_audio[:OVERLAP_SAMPLES] = (
+                                prev_overlap * FADE_OUT
+                                + new_audio[:OVERLAP_SAMPLES] * FADE_IN
+                            )
+
                         if len(new_audio) > 0:
                             yield SAMPLE_RATE, new_audio
 

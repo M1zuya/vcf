@@ -401,6 +401,8 @@ def run_test(
     top_k: int = 30,
     compile_model: bool = False,
     output_prefix: str = None,
+    output_dir: str = None,
+    save_chunks: bool = True,
 ):
     """运行一次流式 TTS 测试并输出详细统计"""
     use_ref = prompt_tokens is not None
@@ -523,11 +525,63 @@ def run_test(
         )
 
     # ── 保存音频 ──
-    if all_audio_chunks and output_prefix:
+    if all_audio_chunks:
+        # 默认输出目录
+        if output_dir is None:
+            output_dir = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "test_fish_output",
+            )
+        os.makedirs(output_dir, exist_ok=True)
+
+        # 用文本前 10 个字符 + 时间戳作为文件名
+        import hashlib
+        text_hash = hashlib.md5(text.encode()).hexdigest()[:6]
+        safe_text = text[:10].replace(" ", "_").replace("/", "_")
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        base_name = f"{safe_text}_{ts}_{text_hash}"
+
+        # ── 1. 保存完整拼接音频 ──
         full_audio = np.concatenate(all_audio_chunks)
-        out_path = f"{output_prefix}.wav"
-        sf.write(out_path, full_audio, SAMPLE_RATE)
-        print(f"  💾 已保存: {out_path} ({len(full_audio)/SAMPLE_RATE:.1f}s)")
+        full_path = os.path.join(output_dir, f"full_{base_name}.wav")
+        sf.write(full_path, full_audio, SAMPLE_RATE)
+        total_dur = len(full_audio) / SAMPLE_RATE
+        print(f"  💾 完整音频: {full_path} ({total_dur:.2f}s, {chunk_idx} chunks)")
+
+        # ── 2. 保存每个音频块（方便逐个听，检查衔接点）──
+        if save_chunks and chunk_idx > 1:
+            chunks_subdir = os.path.join(output_dir, f"chunks_{base_name}")
+            os.makedirs(chunks_subdir, exist_ok=True)
+            for i, chunk in enumerate(all_audio_chunks):
+                chunk_path = os.path.join(
+                    chunks_subdir,
+                    f"chunk_{i+1:03d}_{len(chunk)/SAMPLE_RATE*1000:.0f}ms.wav"
+                )
+                sf.write(chunk_path, chunk, SAMPLE_RATE)
+            print(f"  💾 {chunk_idx} 个音频块: {chunks_subdir}/")
+
+            # ── 3. 保存衔接点音频（chunk边界前后各 20ms 拼接，方便听电流音）──
+            BOUNDARY_MS = 20  # 每边取 20ms
+            boundary_samples = int(BOUNDARY_MS / 1000 * SAMPLE_RATE)
+            boundary_subdir = os.path.join(output_dir, f"boundaries_{base_name}")
+            os.makedirs(boundary_subdir, exist_ok=True)
+            for i in range(len(all_audio_chunks) - 1):
+                prev = all_audio_chunks[i]
+                nxt = all_audio_chunks[i + 1]
+                # 取前一块的尾部 + 后一块的头部
+                prev_tail = prev[-boundary_samples:] if len(prev) >= boundary_samples else prev
+                nxt_head = nxt[:boundary_samples] if len(nxt) >= boundary_samples else nxt
+                # 中间插 20ms 静音分隔，方便听出边界
+                gap = np.zeros(int(0.01 * SAMPLE_RATE), dtype=np.float32)
+                boundary_audio = np.concatenate([prev_tail, gap, nxt_head])
+                b_path = os.path.join(
+                    boundary_subdir,
+                    f"boundary_{i+1:03d}_to_{i+2:03d}.wav"
+                )
+                sf.write(b_path, boundary_audio, SAMPLE_RATE)
+            print(f"  💾 {len(all_audio_chunks)-1} 个衔接点: {boundary_subdir}/")
+        elif chunk_idx <= 1:
+            print(f"  ℹ 只有 1 个音频块，无衔接点需要检查")
 
     return {
         "first_audio_latency_ms": first_audio_latency * 1000
@@ -561,6 +615,8 @@ def run_benchmark(
     decode_every: int = 8,
     first_chunk_threshold: int = 2,
     compile_model: bool = False,
+    output_dir: str = None,
+    save_chunks: bool = False,
 ):
     """模拟多轮对话，统计整体延迟"""
     use_ref = prompt_tokens is not None
@@ -599,6 +655,9 @@ def run_benchmark(
             decode_every=decode_every,
             first_chunk_threshold=first_chunk_threshold,
             compile_model=compile_model,
+            output_prefix=f"bench_{i+1:02d}",
+            output_dir=output_dir,
+            save_chunks=save_chunks,
         )
         results.append(r)
         if r["first_audio_latency_ms"] is not None:
@@ -679,7 +738,9 @@ def main():
     )
     parser.add_argument("--benchmark", action="store_true", help="多轮对话 Benchmark")
     parser.add_argument("--no-warmup", action="store_true", help="跳过预热（仅调试用）")
-    parser.add_argument("--output", default=None, help="输出音频文件前缀")
+    parser.add_argument("--output", default=None, help="输出音频文件前缀（已废弃，默认自动保存）")
+    parser.add_argument("--output-dir", default=None, help="输出目录（默认 test_fish_output/）")
+    parser.add_argument("--no-save-chunks", action="store_true", help="不保存每个音频块（默认保存）")
     parser.add_argument(
         "--disable-cudnn-benchmark", action="store_true",
         help="禁用 cudnn.benchmark（默认启用）"
@@ -736,6 +797,9 @@ def main():
         )
 
     # ── 执行测试 ──
+    output_dir = args.output_dir
+    save_chunks = not args.no_save_chunks
+
     if args.benchmark:
         run_benchmark(
             model=model,
@@ -750,6 +814,8 @@ def main():
             decode_every=args.decode_every,
             first_chunk_threshold=args.first_chunk,
             compile_model=compile_enabled,
+            output_dir=output_dir,
+            save_chunks=save_chunks,
         )
     else:
         run_test(
@@ -767,6 +833,8 @@ def main():
             first_chunk_threshold=args.first_chunk,
             compile_model=compile_enabled,
             output_prefix=args.output,
+            output_dir=output_dir,
+            save_chunks=save_chunks,
         )
 
 
