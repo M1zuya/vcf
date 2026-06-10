@@ -173,6 +173,7 @@ interface FrameData {
   url: string
   hasAudio: boolean
   audioData?: Uint8Array
+  decodedAudioBuffer?: AudioBuffer // 预解码的音频缓冲，播放时无需再 decodeAudioData
   isSilent?: boolean
   audioId?: string // 用于标识帧属于哪个音频组
 }
@@ -190,7 +191,7 @@ export default function Home() {
   const [currentImageUrl, setCurrentImageUrl] = useState<string | null>(null)
   const [showVisualizer, setShowVisualizer] = useState(false)
   const [audioData, setAudioData] = useState<Float32Array | null>(null)
-  const [frameInterval, setFrameInterval] = useState<NodeJS.Timeout | null>(null)
+  const [frameInterval, setFrameInterval] = useState<number | null>(null)
   const [modelConfig, setModelConfig] = useState<ModelConfig>({
     checkpoint_path:
       "/home/tianxuze/StyleSync_PyTorch/vh_platform/wav2lip384x384/final_checkpionts/checkpoint_step000690000.pth",
@@ -225,10 +226,12 @@ export default function Home() {
   const animationFrameRef = useRef<number | null>(null)
   const framesQueue = useRef<FrameData[]>([])
   const pendingAudioData = useRef<Uint8Array | null>(null)
+  const pendingDecodedAudioBuffer = useRef<AudioBuffer | null>(null) // 预解码的音频缓冲
   const processingFrame = useRef<boolean>(false)
   const lastFrameTime = useRef<number>(0)
   const currentAudio = useRef<HTMLAudioElement | null>(null)
   const audioSourceNode = useRef<AudioBufferSourceNode | null>(null)
+  const audioGainNode = useRef<GainNode | null>(null) // 用于控制淡出，避免 stop() 爆音
   const audioPlaybackContext = useRef<AudioContext | null>(null)
   const currentAudioId = useRef<string | null>(null)
   const audioPlaybackCount = useRef<number>(0)  // 播放计数，用于定期重置 AudioContext
@@ -383,13 +386,19 @@ export default function Home() {
       //   }
       //   console.log('[AudioContext] 已重置')
       // }
-      // 停止当前播放的音频
-      if (audioSourceNode.current) {
+      // 淡出并停止旧音频，避免波形截断产生爆音
+      if (audioSourceNode.current && audioGainNode.current && audioPlaybackContext.current) {
         try {
-          audioSourceNode.current.stop()
-          audioSourceNode.current.disconnect()
+          const now = audioPlaybackContext.current.currentTime
+          audioGainNode.current.gain.cancelScheduledValues(now)
+          audioGainNode.current.gain.setValueAtTime(audioGainNode.current.gain.value, now)
+          audioGainNode.current.gain.linearRampToValueAtTime(0, now + 0.02) // 20ms 淡出
+          const oldSource = audioSourceNode.current
+          setTimeout(() => {
+            try { oldSource.stop() } catch (e) { /* ignore */ }
+          }, 30) // 等淡出完成后再 stop
         } catch (e) {
-          // 忽略已停止的错误
+          try { audioSourceNode.current?.stop() } catch (e2) { /* ignore */ }
         }
         audioSourceNode.current = null
       }
@@ -399,19 +408,26 @@ export default function Home() {
         audioPlaybackContext.current = new (window.AudioContext || window.webkitAudioContext)()
       }
 
-      // 解码音频数据
-      const audioBuffer = await audioPlaybackContext.current.decodeAudioData(audioData.buffer as ArrayBuffer)
-      //const audioBuffer = await audioPlaybackContext.current.decodeAudioData(audioData.buffer.slice(0))
+      // 解码音频数据 — 使用 slice(0) 避免 buffer 偏移问题
+      const audioBuffer = await audioPlaybackContext.current.decodeAudioData(
+        audioData.buffer.slice(0) as ArrayBuffer
+      )
 
-      // 创建音频源
+      // 创建音频源，经由 GainNode 接入
       const source = audioPlaybackContext.current.createBufferSource()
       source.buffer = audioBuffer
-      source.connect(audioPlaybackContext.current.destination)
+      const gain = audioPlaybackContext.current.createGain()
+      gain.gain.value = 1.0
+      source.connect(gain)
+      gain.connect(audioPlaybackContext.current.destination)
+      audioGainNode.current = gain
 
       // 设置事件处理
       source.onended = () => {
         setIsAudioPlaying(false)
-        audioSourceNode.current = null
+        if (audioSourceNode.current === source) {
+          audioSourceNode.current = null
+        }
         currentFrameIsSilent.current = false;
         currentFrameAudioId.current = null;
       }
@@ -546,6 +562,65 @@ export default function Home() {
     }
   }
 
+  // 使用预解码的 AudioBuffer 直接播放（无异步延迟）
+  const playFromDecodedBuffer = (audioBuffer: AudioBuffer): boolean => {
+    try {
+      if (!audioPlaybackContext.current) {
+        audioPlaybackContext.current = new (window.AudioContext || window.webkitAudioContext)()
+      }
+
+      // 淡出并停止旧音频，避免波形截断产生爆音
+      if (audioSourceNode.current && audioGainNode.current) {
+        try {
+          const now = audioPlaybackContext.current.currentTime
+          audioGainNode.current.gain.cancelScheduledValues(now)
+          audioGainNode.current.gain.setValueAtTime(audioGainNode.current.gain.value, now)
+          audioGainNode.current.gain.linearRampToValueAtTime(0, now + 0.02) // 20ms 淡出
+          const oldSource = audioSourceNode.current
+          setTimeout(() => {
+            try { oldSource.stop() } catch (e) { /* ignore */ }
+          }, 30) // 等淡出完成后再 stop
+        } catch (e) {
+          try { audioSourceNode.current?.stop() } catch (e2) { /* ignore */ }
+        }
+        audioSourceNode.current = null
+      }
+
+      const source = audioPlaybackContext.current.createBufferSource()
+      source.buffer = audioBuffer
+      const gain = audioPlaybackContext.current.createGain()
+      gain.gain.value = 1.0
+      source.connect(gain)
+      gain.connect(audioPlaybackContext.current.destination)
+      audioGainNode.current = gain
+
+      source.onended = () => {
+        setIsAudioPlaying(false)
+        if (audioSourceNode.current === source) {
+          audioSourceNode.current = null
+        }
+        currentFrameIsSilent.current = false
+        currentFrameAudioId.current = null
+      }
+
+      audioSourceNode.current = source
+      // 使用 currentTime 精确调度，而非 start(0)
+      source.start(audioPlaybackContext.current.currentTime)
+      setIsAudioPlaying(true)
+
+      // 提取音频数据用于可视化
+      if (showVisualizer) {
+        const channelData = audioBuffer.getChannelData(0)
+        setAudioData(channelData)
+      }
+
+      return true
+    } catch (error) {
+      console.error("预解码音频播放失败:", error)
+      return false
+    }
+  }
+
   // 尝试多种方法播放音频
   const tryPlayAudio = async (audioData: Uint8Array): Promise<boolean> => {
     // 方法1: 使用WebAudio API直接播放
@@ -639,41 +714,36 @@ export default function Home() {
     }
   }
 
-  // 处理帧队列，控制帧率为25fps
-  const processFrameQueue = () => {
-    // 断开连接时不处理队列
-    if (!isConnected) {
-      return
-    }
-    if (processingFrame.current || framesQueue.current.length === 0) {
-      return
-    }
+  // 帧率控制：25fps = 40ms/帧，3ms容差避免浏览器计时抖动
+  const TARGET_FPS = 25
+  const FRAME_TIME = 1000 / TARGET_FPS // 40ms
+  const TOLERANCE = 3 // 允许3ms容差
+
+  // 处理帧队列，使用 rAF timestamp 控制 25fps 稳定输出
+  const processFrameQueue = (timestamp: number) => {
+    if (!isConnected) return
+    if (processingFrame.current) return
+    if (framesQueue.current.length === 0) return
+
+    // 帧率控制：距离上次播放不足一帧时间则跳过
+    const elapsed = timestamp - lastFrameTime.current
+    if (elapsed < FRAME_TIME - TOLERANCE) return
 
     // 检查并移除所有静音音频及其对应帧
     if (skipSilentAudio) {
       removeAllSilentAudioFrames()
     }
 
-    // 如果队列为空（可能是因为所有帧都被跳过了），则直接返回
     if (framesQueue.current.length === 0) return
 
-    const now = performance.now()
-    const elapsed = now - lastFrameTime.current
-    const frameTime = 1000 / 25 // 25fps，精确40ms一帧
-
-    // 只有时间到了才播放下一帧
-    if (elapsed < frameTime) {
-      return
+    // 防止帧积压：如果落后超过1.5帧时间，直接对齐到当前时间戳
+    if (elapsed > FRAME_TIME * 1.5) {
+      lastFrameTime.current = timestamp
+    } else {
+      lastFrameTime.current += FRAME_TIME
     }
 
     processingFrame.current = true
-
-    // // 更新时间：如果延迟超过1帧，从当前时间重新开始，避免累积
-    // if (elapsed > frameTime * 1.5) {
-    //   lastFrameTime.current = now
-    // } else {
-    //   lastFrameTime.current += frameTime
-    // }
 
     const frame = framesQueue.current.shift()
     if (frame) {
@@ -689,39 +759,50 @@ export default function Home() {
       // 设置新的图像
       setCurrentImageUrl(frame.url)
 
-      // 如果帧有关联的音频，立即播放它（不等待，确保音视频同步）
+      // 如果帧有关联的音频，播放它
       if (frame.hasAudio && frame.audioData) {
-        // 立即播放音频，不等待Promise完成
-        tryPlayAudio(frame.audioData).catch((err) => {
-          console.error("音频播放异常:", err)
-        })
+        const decodedBuf = frame.decodedAudioBuffer || pendingDecodedAudioBuffer.current
+        if (decodedBuf) {
+          playFromDecodedBuffer(decodedBuf)
+          pendingDecodedAudioBuffer.current = null
+        } else {
+          // 降级：异步解码后播放
+          tryPlayAudio(frame.audioData).catch((err) => {
+            console.error("音频播放异常:", err)
+          })
+        }
       }
     }
 
     processingFrame.current = false
   }
 
-  // 设置帧处理定时器和队列长度发送定时器
+  // 设置 rAF 帧处理循环和队列长度发送定时器
   useEffect(() => {
     if (isConnected) {
-      // 处理帧的定时器
-      const interval = setInterval(processFrameQueue, 10)
-      setFrameInterval(interval)
-      
+      let rafId: number
+      // 使用 requestAnimationFrame 驱动帧播放，浏览器刷新前回调，天然流畅
+      const rafLoop = (timestamp: number) => {
+        processFrameQueue(timestamp)
+        rafId = requestAnimationFrame(rafLoop)
+      }
+      rafId = requestAnimationFrame(rafLoop)
+      setFrameInterval(rafId)
+
       // 每500毫秒发送一次队列长度
       queueLengthSender.current = setInterval(() => {
         sendQueueLength();
       }, 500);
-      
+
       return () => {
-        clearInterval(interval)
+        cancelAnimationFrame(rafId)
         if (queueLengthSender.current) {
           clearInterval(queueLengthSender.current);
         }
       }
     } else {
-      if (frameInterval) {
-        clearInterval(frameInterval)
+      if (frameInterval !== null) {
+        cancelAnimationFrame(frameInterval)
         setFrameInterval(null)
       }
       if (queueLengthSender.current) {
@@ -798,6 +879,12 @@ export default function Home() {
           setIsConnected(true)
           setIsConnecting(false)
           videoSocketRef.current = videoSocket
+
+          // 预创建 AudioContext，避免首次播放音频时懒创建延迟
+          if (!audioPlaybackContext.current) {
+            audioPlaybackContext.current = new (window.AudioContext || window.webkitAudioContext)()
+          }
+
           toast({ title: "连接成功", description: "已连接到虚拟人交互系统" })
         }
 
@@ -940,6 +1027,7 @@ export default function Home() {
 
     // 清理待处理的音频
     pendingAudioData.current = null
+    pendingDecodedAudioBuffer.current = null
     currentAudioId.current = null
 
     // 重置跳过的静音帧计数
@@ -1076,12 +1164,13 @@ export default function Home() {
             currentAudioId.current = generateAudioId()
           }
 
-          // 创建带音频的帧
+          // 创建带音频的帧（携带预解码的 AudioBuffer）
           const frame: FrameData = {
             blob: imgBlob,
             url: imgUrl,
             hasAudio: true,
             audioData: pendingAudioData.current,
+            decodedAudioBuffer: pendingDecodedAudioBuffer.current || undefined,
             isSilent: isSilent,
             audioId: currentAudioId.current,
           }
@@ -1093,7 +1182,7 @@ export default function Home() {
             console.log(`检测到静音音频，ID: ${currentAudioId.current}`)
           }
 
-          // 清空待处理的音频
+          // 清空待处理的音频数据
           pendingAudioData.current = null
 
           // 如果是第一帧，标记视频已开始
@@ -1125,8 +1214,29 @@ export default function Home() {
         // 生成新的音频ID
         currentAudioId.current = generateAudioId()
 
-        // 保存为待处理的音频，等待下一帧到来时关联
+        // 保存原始数据用于兼容
         pendingAudioData.current = audioData
+
+        // 立即预解码音频，缓存结果供首帧到达时同步播放
+        try {
+          if (!audioPlaybackContext.current) {
+            audioPlaybackContext.current = new (window.AudioContext || window.webkitAudioContext)()
+          }
+          const audioBuffer = await audioPlaybackContext.current.decodeAudioData(
+            audioData.buffer.slice(0) as ArrayBuffer
+          )
+          pendingDecodedAudioBuffer.current = audioBuffer
+
+          if (isTestMode) {
+            console.log(
+              `音频预解码成功, ID: ${currentAudioId.current}, 时长: ${audioBuffer.duration.toFixed(3)}s`
+            )
+          }
+        } catch (decodeErr) {
+          console.error("音频预解码失败:", decodeErr)
+          pendingDecodedAudioBuffer.current = null
+        }
+
         console.log(`收到音频，等待下一帧关联，ID: ${currentAudioId.current}`)
 
         // 测试模式下自动下载原始音频
@@ -1220,7 +1330,7 @@ export default function Home() {
           silenceStartTime.current = Date.now()
         } else if (isSpeaking.current) {
           const silenceDuration = Date.now() - silenceStartTime.current
-          if (silenceDuration > 300) stopRecording()
+          if (silenceDuration > 50) stopRecording()
         }
       }
 

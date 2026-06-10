@@ -106,13 +106,16 @@ async def ask_llm_by_stream(query, history_messages, max_message_turns, _tts_id,
                 continue
             data = (sentence, _tts_id, response_audios_path, sentence_id, current_timestamp)
             try:
-                # 使用带超时的 put，如果队列满了等 0.1 秒，给 TTS 一点处理时间
-                text_queue.put(data, timeout=0.1)
+                # 等待 TTS 处理完（最长 2 秒），避免丢弃句子导致漏字
+                text_queue.put(data, timeout=2.0)
             except queue.Full:
-                # 如果等了 0.1 秒还是满的，说明 TTS 真的卡住了，丢弃最旧的数据
-                if not text_queue.empty():
-                    text_queue.get()
-                text_queue.put_nowait(data)
+                # 只有极端情况下才丢弃最旧的句子，并打印警告便于排查
+                print(f'[WARNING] text_queue 已满，丢弃最旧句子: {sentence}')
+                try:
+                    text_queue.get_nowait()
+                    text_queue.put_nowait(data)
+                except Exception:
+                    print(f'[ERROR] text_queue 恢复失败，句子丢失: {sentence}')
             
             # 减少日志频率，只在 DEBUG 模式下打印
             # print(f'加入tts队列：{data[0]}, 时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
@@ -192,6 +195,7 @@ async def asr_process(websocket: WebSocket, token: str):
             
             yyend = time.time()
             print(f"处理结束: {datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}")
+            print(f"音频处理结果:{bart_res}")
             print(f"音频处理时间: {yyend - yystart}")
 
             # ------------------------------------------------------------
@@ -606,9 +610,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                 sr = 44100  # Fish Speech S2 codec 默认采样率
                 first_chunk = True
                 chunk_index = 1
-                audio_buffer = []  # 累积 PCM，避免过短音频发送到 Wav2Lip
-                buffered_samples = 0
-                
+                tts_interrupted = False
                 try:
                     for sr, audio_chunk in unified_stream_tts(sentence):
                         if first_chunk:
@@ -618,41 +620,53 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         
                         audio_chunk = resample_audio_16k(audio_chunk, sr)
                         sr = 16000
+                        # 末尾淡出，避免 chunk 结束时波形截断产生咔嚓音
+                        fade_len = min(int(0.02 * sr), len(audio_chunk) // 3)  # 20ms
+                        if fade_len > 0:
+                            fade_env = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+                            audio_chunk[-fade_len:] = audio_chunk[-fade_len:] * fade_env
                         if tts_id.value != _tts_id:
                             print("TTS中途中断")
+                            tts_interrupted = True
                             break
                         
-                        audio_buffer.append(audio_chunk)
-                        buffered_samples += len(audio_chunk)
-                        
-                        if buffered_samples >= MIN_WAV2LIP_SAMPLES:
-                            combined = np.concatenate(audio_buffer)
-                            chunk_audio_path = os.path.join(response_audios_path, f"{sentence_id}_{chunk_index}.wav")
-                            os.makedirs(os.path.dirname(chunk_audio_path), exist_ok=True)
-                            wavfile.write(chunk_audio_path, 16000, combined)
-                            audio_queue.put((_tts_id, chunk_audio_path, sentence, combined, chunk_index, current_timestamp))
-                            print(f'---------------------put audio_queue 时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]} --------------------')
-                            chunk_index += 1
-                            audio_buffer = []
-                            buffered_samples = 0
-                        
-                        # 删除不必要的 sleep，严重影响性能
-                        # time.sleep(0.005)
-                    
-                    if buffered_samples > 0:
-                        combined = np.concatenate(audio_buffer)
                         chunk_audio_path = os.path.join(response_audios_path, f"{sentence_id}_{chunk_index}.wav")
                         os.makedirs(os.path.dirname(chunk_audio_path), exist_ok=True)
-                        wavfile.write(chunk_audio_path, 16000, combined)
-                        audio_queue.put((_tts_id, chunk_audio_path, sentence, combined, chunk_index, current_timestamp))
-                        
+                        wavfile.write(chunk_audio_path, 16000, audio_chunk)
+                        audio_queue.put((_tts_id, chunk_audio_path, sentence, audio_chunk, chunk_index, current_timestamp))
+                        print(f'---------------------put audio_queue 时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]} --------------------')
+                        chunk_index += 1
+                    # 句子结束后添加静音停顿，形成自然的句间间隔
+                    if not tts_interrupted:
+                        silence_samples = int(16000 * 0.2)  # 200ms
+                        silence = np.zeros(silence_samples, dtype=np.float32)
+                        silence_path = os.path.join(response_audios_path, f"{sentence_id}_{chunk_index}_silence.wav")
+                        os.makedirs(os.path.dirname(silence_path), exist_ok=True)
+                        wavfile.write(silence_path, 16000, silence.reshape(-1, 1))
+                        audio_queue.put((_tts_id, silence_path, sentence, silence, chunk_index, current_timestamp))
+                        chunk_index += 1
                 except Exception as e:
                     print(f"TTS生成失败: {e}")
+                    retry_interrupted = False
                     try:
                         print("重试TTS生成...")
                         for sr, audio_chunk in unified_stream_tts(sentence):
+                            if tts_id.value != _tts_id:
+                                print("TTS重试中途中断")
+                                retry_interrupted = True
+                                break
                             audio_chunk = resample_audio_16k(audio_chunk, sr)
+                            # 末尾淡出，避免 chunk 结束时波形截断产生咔嚓音
+                            fade_len = min(int(0.02 * 16000), len(audio_chunk) // 3)
+                            if fade_len > 0:
+                                fade_env = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+                                audio_chunk[-fade_len:] = audio_chunk[-fade_len:] * fade_env
                             audio_queue.put((_tts_id, None, sentence, audio_chunk, chunk_index, current_timestamp))
+                            chunk_index += 1
+                        # 重试成功也添加句间停顿
+                        if not retry_interrupted:
+                            silence = np.zeros(int(16000 * 0.2), dtype=np.float32)
+                            audio_queue.put((_tts_id, None, sentence, silence, chunk_index, current_timestamp))
                             chunk_index += 1
                     except Exception as retry_e:
                         print(f"TTS重试失败: {retry_e}")
@@ -679,7 +693,7 @@ if __name__ == "__main__":
     audio_queue = Queue()
     data_queue = Queue()
     result_queue = Queue()
-    text_queue = Queue(maxsize=5)  # 限制队列大小，防止 LLM 生成过快导致内存爆炸
+    text_queue = Queue(maxsize=20)  # 增大队列，避免 LLM 生成快于 TTS 时丢弃短句导致漏字
     
     tts_id = Value("i", 0)
     audio_flag = Value('i', 1)

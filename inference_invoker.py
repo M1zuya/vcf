@@ -3,7 +3,6 @@ from torch.multiprocessing import Queue
 import requests
 import json
 import os
-from datetime import datetime
 
 
 # 唇形匹配模型接口地址
@@ -66,7 +65,7 @@ def inference(data_queue, result_queue):
                                 
                                 # 标记首帧已处理
                                 if first_chunk:
-                                    print(f'sentence_id 放入result_queue: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
+                                    #print(f'{sentence_id} 放入result_queue: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
                                     first_chunk = False
                                 
                             except json.JSONDecodeError as e:

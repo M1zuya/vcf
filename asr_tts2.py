@@ -70,7 +70,7 @@ if hasattr(_ts, 'add_safe_globals'):
 
 CUDA_AVAILABLE = torch.cuda.is_available() and not os.environ.get("CUDA_VISIBLE_DEVICES", "") == ""
 ASR_DEVICE = "cuda:4"
-TTS_DEVICE = os.environ.get("TTS_DEVICE", "cuda:5" if CUDA_AVAILABLE else "cpu")
+TTS_DEVICE = "cuda:5"
 
 # 参考音频路径（用于音色克隆）
 REFERENCE_AUDIO_PATH = os.environ.get("TTS_REF_AUDIO", "").strip() or os.path.join(
@@ -114,12 +114,19 @@ def reset_xtts_first_sentence_flag():
 
 
 def resample_audio_16k(audio: np.ndarray, sample_rate: int) -> np.ndarray:
-    """将音频重采样到 16kHz（多相滤波，相位连续，无边界电流音）"""
+    """将音频重采样到 16kHz（多相滤波，边界 padding 消除 FIR 振铃）"""
     if sample_rate == 16000:
         return audio
     g = math.gcd(sample_rate, 16000)
     up = 16000 // g
     down = sample_rate // g
+    # 边界 reflect padding 消除 FIR 滤波器首尾振铃效应
+    pad_len = min(512, len(audio) // 2)
+    if pad_len > 0:
+        padded = np.pad(audio.astype(np.float64), (pad_len, pad_len), mode='reflect')
+        resampled = sps.resample_poly(padded, up, down)
+        trim = int(pad_len * up / down)
+        return resampled[trim:-trim].astype(np.float32)
     return sps.resample_poly(audio.astype(np.float64), up, down).astype(np.float32)
 
 
@@ -174,6 +181,20 @@ def _init_fish_s2():
         from fish_speech.tokenizer import FishTokenizer
         _s2_model.tokenizer = FishTokenizer.from_pretrained(str(checkpoint_path))
         print("    ✓ tokenizer 手动加载完成")
+
+    # [加速] int8 weight-only 权重量化（省 2x 显存带宽，实测 RTF 提升 37%）
+    if torch.cuda.is_available():
+        try:
+            from tools.llama.quantize import WeightOnlyInt8QuantHandler
+            t_quant = time.time()
+            handler = WeightOnlyInt8QuantHandler(_s2_model)
+            quantized_sd = handler.create_quantized_state_dict()
+            handler.convert_for_runtime()
+            _s2_model.load_state_dict(quantized_sd, strict=False, assign=True)
+            del quantized_sd, handler
+            print(f"    ✓ int8 量化完成 ({time.time() - t_quant:.1f}s, Linear weights: bf16 → int8)")
+        except Exception as e:
+            print(f"    ⚠ int8 量化跳过: {e}")
 
     # [加速] torch.compile decode_one_token with reduce-overhead
     # reduce-overhead 模式内部使用 CUDA Graph 消除 kernel launch overhead
@@ -595,7 +616,7 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
     # 优化后的流式参数（来自 test_fish2 实测）
     STREAM_EVERY = 4       # 每 4 token yield（减少 overhead）
     DECODE_EVERY_N = 8     # 每 8 chunk 解码一次 codec
-    FIRST_CHUNK_THRESHOLD = 2  # 首包只等 2 个 chunk
+    FIRST_CHUNK_THRESHOLD = 3  # 首包等 3 chunk（test_fish2 实测：12 tokens 覆盖 ~420ms gap，消除断流）
 
     # ── 交叉渐变参数 ──
     # codec 解码帧移不严格对齐 VQ code 边界，硬切会产生电流音。
