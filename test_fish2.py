@@ -9,7 +9,7 @@ test_fish2.py — 独立 TTS 测试脚本
 
 用法:
     python test_fish2.py                          # 使用内置测试文本
-    python test_fish2.py "你好，今天天气不错"      # 自定义文本
+    python test_fish2.py "电话号码：1-8-6-1-2-3-4-5-6-7-8"      # 自定义文本
 """
 
 import sys
@@ -22,14 +22,14 @@ from datetime import datetime
 if "TTS_ENGINE" not in os.environ:
     os.environ["TTS_ENGINE"] = "fish-s2"
 if "TTS_DEVICE" not in os.environ:
-    os.environ["TTS_DEVICE"] = "cuda:5"
+    os.environ["TTS_DEVICE"] = "cuda:1"
 
 import numpy as np
 from scipy.io import wavfile
 from scipy.fft import rfft, rfftfreq
 
 from asr_tts2 import (
-    unified_stream_tts, warmup_tts_for_serve,
+    unified_stream_tts, warmup_tts_for_serve, prepare_tts_worker,
     resample_audio_16k, reset_xtts_first_sentence_flag
 )
 
@@ -40,19 +40,27 @@ REF_AUDIO = os.path.join(BASE_DIR, "reference", "zhongli_reference.wav")
 
 
 def warmup():
-    """预热 TTS 模型"""
+    """预热 TTS 模型（与 test_main.py 一致）"""
     print("=" * 60)
     print("预热 TTS...")
     print("=" * 60)
     t0 = time.time()
 
+    prepare_tts_worker()
     if os.path.exists(REF_AUDIO):
         warmup_tts_for_serve(REF_AUDIO)
     else:
         warmup_tts_for_serve()
 
-    for sr, chunk in unified_stream_tts("你好"):
-        break
+    # Fish Speech S2 额外预热：生成一句话确保缓存就绪
+    n = 0
+    warmup_start = time.time()
+    for sr, chunk in unified_stream_tts("电话号码：12345678"):
+        if n == 0:
+            print(f'  首包实测: {(time.time()-warmup_start)*1000:.0f}ms, 采样率: {sr}')
+        n += 1
+        if n >= 3:
+            break
 
     print(f"预热完成，耗时 {time.time() - t0:.1f}s")
     print("=" * 60)
@@ -60,16 +68,18 @@ def warmup():
 
 def process_sentence(text: str, out_dir: str, sentence_idx: int):
     """
-    完全复刻 test_main.py tts_thread 的处理逻辑：
+    复刻 test_main.py tts_thread 的处理逻辑 + 每包延迟/RTF 记录：
     1. unified_stream_tts 流式生成
     2. 保存原始音频（44100 Hz）到 raw/ 子目录
     3. resample_audio_16k 重采样
     4. 末尾淡出
     5. 每个 chunk 单独保存为 WAV
-    6. 返回拼接后的完整句子音频
+    6. 异常时自动重试（与 test_main 一致）
+    7. 记录每包延迟（句子开始→该包生成时间）和累计 RTF（耗时/音频时长）
+    8. 返回拼接后的完整句子音频
     """
     OUT_SR = 16000
-    SHORT_THRESHOLD_S = 0.02  # 15ms 以下视为短 chunk（需合并）
+    SHORT_THRESHOLD_S = 0.02  # 20ms 以下视为短 chunk（需合并）
     all_chunks = []
     all_chunks_raw = []  # 保存原始音频（用于诊断）
     chunk_index = 1
@@ -79,62 +89,148 @@ def process_sentence(text: str, out_dir: str, sentence_idx: int):
 
     print(f"\n{'─' * 40}")
     print(f"句子 #{sentence_idx}: '{text}'")
-    t0 = time.time()
+    sentence_start = time.time()
     first_chunk = True
+    last_chunk_time = sentence_start
+    cumul_audio_s = 0.0
+    chunk_rtf_log = []  # (chunk_idx, audio_s, latency_s, interval_s, cum_rtf)
 
-    for gen_sr, audio_chunk in unified_stream_tts(text):
-        if first_chunk:
-            print(f"  首包延迟: {time.time() - t0:.2f}s")
-            first_chunk = False
+    try:
+        reset_xtts_first_sentence_flag()
+        for gen_sr, audio_chunk in unified_stream_tts(text):
+            chunk_time = time.time()
+            if first_chunk:
+                print(f"  首包延迟: {chunk_time - sentence_start:.2f}s")
+                first_chunk = False
 
-        orig_samples = len(audio_chunk)
-        orig_dur_s = orig_samples / gen_sr
-
-        # ── 短 chunk 合并：暂存等待下一个 chunk ──
-        if orig_dur_s < SHORT_THRESHOLD_S:
-            if pending_audio is not None:
-                pending_audio = np.concatenate([pending_audio, audio_chunk])
-            else:
-                pending_audio = audio_chunk.copy()
-            pending_sr = gen_sr
-            short_chunk_count += 1
-            print(f"  ⏳ 短chunk暂存: {orig_samples} smp ({orig_dur_s*1000:.1f}ms @{gen_sr}Hz), 等待合并")
-            continue
-
-        # ── 有暂存的短 chunk：拼到当前 chunk 前面 ──
-        if pending_audio is not None and pending_sr == gen_sr:
-            audio_chunk = np.concatenate([pending_audio, audio_chunk])
             orig_samples = len(audio_chunk)
             orig_dur_s = orig_samples / gen_sr
-            pending_audio = None
-            pending_sr = None
-            print(f"  🔗 已合并: 当前 chunk 变为 {orig_samples} smp ({orig_dur_s*1000:.1f}ms)")
 
-        # ── 保存原始音频（44100 Hz）──
-        raw_dir = os.path.join(out_dir, "raw")
-        os.makedirs(raw_dir, exist_ok=True)
-        raw_chunk_path = os.path.join(raw_dir, f"s{sentence_idx:02d}_chunk_{chunk_index:03d}_raw.wav")
-        wavfile.write(raw_chunk_path, gen_sr, audio_chunk)
-        all_chunks_raw.append(audio_chunk)
+            # ── 短 chunk 合并：暂存等待下一个 chunk ──
+            if orig_dur_s < SHORT_THRESHOLD_S:
+                if pending_audio is not None:
+                    pending_audio = np.concatenate([pending_audio, audio_chunk])
+                else:
+                    pending_audio = audio_chunk.copy()
+                pending_sr = gen_sr
+                short_chunk_count += 1
+                print(f"  ⏳ 短chunk暂存: {orig_samples} smp ({orig_dur_s*1000:.1f}ms @{gen_sr}Hz), 等待合并")
+                continue
 
-        # ── 重采样（与 test_main.py:654 一致）──
-        audio_chunk = resample_audio_16k(audio_chunk, gen_sr)
+            # ── 有暂存的短 chunk：拼到当前 chunk 前面 ──
+            if pending_audio is not None and pending_sr == gen_sr:
+                audio_chunk = np.concatenate([pending_audio, audio_chunk])
+                orig_samples = len(audio_chunk)
+                orig_dur_s = orig_samples / gen_sr
+                pending_audio = None
+                pending_sr = None
+                print(f"  🔗 已合并: 当前 chunk 变为 {orig_samples} smp ({orig_dur_s*1000:.1f}ms)")
 
-        # ── 末尾淡出（与 test_main.py:656-660 一致）──
-        fade_len = min(int(0.02 * OUT_SR), len(audio_chunk) // 3)
-        if fade_len > 0:
-            fade_env = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
-            audio_chunk[-fade_len:] = audio_chunk[-fade_len:] * fade_env
+            # ── 保存原始音频（44100 Hz）──
+            raw_dir = os.path.join(out_dir, "raw")
+            os.makedirs(raw_dir, exist_ok=True)
+            raw_chunk_path = os.path.join(raw_dir, f"s{sentence_idx:02d}_chunk_{chunk_index:03d}_raw.wav")
+            wavfile.write(raw_chunk_path, gen_sr, audio_chunk)
+            all_chunks_raw.append(audio_chunk)
 
-        dur = len(audio_chunk) / OUT_SR
-        print(f"  chunk #{chunk_index}: {len(audio_chunk)} samples ({dur:.3f}s)")
+            # ── 重采样 ──
+            audio_chunk = resample_audio_16k(audio_chunk, gen_sr)
 
-        # ── 保存单独 chunk（重采样后）──
-        chunk_path = os.path.join(out_dir, f"s{sentence_idx:02d}_chunk_{chunk_index:03d}.wav")
-        wavfile.write(chunk_path, OUT_SR, audio_chunk)
+            # ── 末尾淡出 ──
+            fade_len = min(int(0.02 * OUT_SR), len(audio_chunk) // 3)
+            if fade_len > 0:
+                fade_env = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+                audio_chunk[-fade_len:] = audio_chunk[-fade_len:] * fade_env
 
-        all_chunks.append(audio_chunk)
-        chunk_index += 1
+            # ── RTF/延迟统计 ──
+            chunk_dur_s = len(audio_chunk) / OUT_SR
+            cumul_audio_s += chunk_dur_s
+            chunk_latency = chunk_time - sentence_start
+            chunk_interval = chunk_time - last_chunk_time
+            last_chunk_time = chunk_time
+            cumul_rtf = chunk_latency / cumul_audio_s if cumul_audio_s > 0 else 0
+            chunk_rtf_log.append((chunk_index, chunk_dur_s, chunk_latency, chunk_interval, cumul_rtf))
+
+            interval_str = f"{chunk_interval*1000:.0f}ms" if chunk_index > 1 else "-"
+            print(f"  chunk #{chunk_index:02d} | dur:{chunk_dur_s:.3f}s | 延迟:{chunk_latency:.2f}s | 间隔:{interval_str} | 累计RTF:{cumul_rtf:.2f}")
+
+            # ── 保存单独 chunk（重采样后）──
+            chunk_path = os.path.join(out_dir, f"s{sentence_idx:02d}_chunk_{chunk_index:03d}.wav")
+            wavfile.write(chunk_path, OUT_SR, audio_chunk)
+
+            all_chunks.append(audio_chunk)
+            chunk_index += 1
+
+    except Exception as e:
+        print(f"  ❌ TTS生成失败: {e}")
+        print(f"  🔄 重试TTS生成...")
+        retry_chunk_index = chunk_index
+        retry_short_count = 0
+        retry_pending_audio = None
+        retry_pending_sr = None
+
+        try:
+            reset_xtts_first_sentence_flag()
+            for gen_sr, audio_chunk in unified_stream_tts(text):
+                chunk_time = time.time()
+
+                orig_dur_s = len(audio_chunk) / gen_sr
+                if orig_dur_s < SHORT_THRESHOLD_S:
+                    if retry_pending_audio is not None:
+                        retry_pending_audio = np.concatenate([retry_pending_audio, audio_chunk])
+                    else:
+                        retry_pending_audio = audio_chunk.copy()
+                    retry_pending_sr = gen_sr
+                    retry_short_count += 1
+                    continue
+
+                if retry_pending_audio is not None and retry_pending_sr == gen_sr:
+                    audio_chunk = np.concatenate([retry_pending_audio, audio_chunk])
+                    retry_pending_audio = None
+                    retry_pending_sr = None
+
+                # 重采样 + 淡出（重试时不保留原始文件以加速）
+                audio_chunk = resample_audio_16k(audio_chunk, gen_sr)
+                fade_len = min(int(0.02 * OUT_SR), len(audio_chunk) // 3)
+                if fade_len > 0:
+                    fade_env = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+                    audio_chunk[-fade_len:] = audio_chunk[-fade_len:] * fade_env
+
+                chunk_dur_s = len(audio_chunk) / OUT_SR
+                cumul_audio_s += chunk_dur_s
+                chunk_latency = chunk_time - sentence_start
+                chunk_interval = chunk_time - last_chunk_time
+                last_chunk_time = chunk_time
+                cumul_rtf = chunk_latency / cumul_audio_s if cumul_audio_s > 0 else 0
+                chunk_rtf_log.append((retry_chunk_index, chunk_dur_s, chunk_latency, chunk_interval, cumul_rtf))
+
+                interval_str = f"{chunk_interval*1000:.0f}ms" if retry_chunk_index > 1 else "-"
+                print(f"  [重试] chunk #{retry_chunk_index:02d} | dur:{chunk_dur_s:.3f}s | 延迟:{chunk_latency:.2f}s | 间隔:{interval_str} | 累计RTF:{cumul_rtf:.2f}")
+
+                chunk_path = os.path.join(out_dir, f"s{sentence_idx:02d}_chunk_{retry_chunk_index:03d}.wav")
+                wavfile.write(chunk_path, OUT_SR, audio_chunk)
+                all_chunks.append(audio_chunk)
+                retry_chunk_index += 1
+
+            # 重试-处理残留短chunk
+            if retry_pending_audio is not None:
+                audio_chunk = resample_audio_16k(retry_pending_audio, retry_pending_sr)
+                fade_len = min(int(0.02 * OUT_SR), len(audio_chunk) // 3)
+                if fade_len > 0:
+                    fade_env = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+                    audio_chunk[-fade_len:] = audio_chunk[-fade_len:] * fade_env
+                chunk_path = os.path.join(out_dir, f"s{sentence_idx:02d}_chunk_{retry_chunk_index:03d}.wav")
+                wavfile.write(chunk_path, OUT_SR, audio_chunk)
+                all_chunks.append(audio_chunk)
+                print(f"  [重试-尾] chunk #{retry_chunk_index:02d}: 末尾残留短chunk, {len(audio_chunk)}smp")
+                retry_chunk_index += 1
+
+            chunk_index = retry_chunk_index
+            short_chunk_count += retry_short_count
+            print(f"  ✓ 重试成功")
+        except Exception as retry_e:
+            print(f"  ❌ 重试也失败了: {retry_e}")
+            return np.array([], dtype=np.float32)
 
     # ── 循环结束后，处理最后残留的短 chunk（句子末尾常见）──
     if pending_audio is not None:
@@ -152,7 +248,7 @@ def process_sentence(text: str, out_dir: str, sentence_idx: int):
             fade_env = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
             audio_chunk[-fade_len:] = audio_chunk[-fade_len:] * fade_env
         dur = len(audio_chunk) / OUT_SR
-        print(f"  chunk #{chunk_index} (尾): {len(audio_chunk)} samples ({dur:.3f}s) [末尾残留短chunk]")
+        print(f"  chunk #{chunk_index:02d} (尾): {len(audio_chunk)} samples ({dur:.3f}s) [末尾残留短chunk]")
         chunk_path = os.path.join(out_dir, f"s{sentence_idx:02d}_chunk_{chunk_index:03d}.wav")
         wavfile.write(chunk_path, OUT_SR, audio_chunk)
         all_chunks.append(audio_chunk)
@@ -162,7 +258,7 @@ def process_sentence(text: str, out_dir: str, sentence_idx: int):
         print("  ⚠ 未生成任何音频")
         return np.array([], dtype=np.float32)
 
-    elapsed = time.time() - t0
+    elapsed = time.time() - sentence_start
     
     # ── 保存完整的原始音频（44100 Hz）──
     if all_chunks_raw:
@@ -174,12 +270,25 @@ def process_sentence(text: str, out_dir: str, sentence_idx: int):
     
     full_audio = np.concatenate(all_chunks)
 
-    # ── 句间静音（与 test_main.py:674 一致）──
+    # ── 句间静音（与 test_main.py 一致）──
     silence = np.zeros(int(OUT_SR * 0.2), dtype=np.float32)
 
+    total_audio_s = len(full_audio) / OUT_SR
+    final_rtf = elapsed / total_audio_s if total_audio_s > 0 else 0
     short_info = f", {short_chunk_count} 个短chunk（已与相邻chunk合并）" if short_chunk_count > 0 else ""
-    print(f"  完成: {len(all_chunks)} chunks, {len(full_audio)} samples ({len(full_audio)/OUT_SR:.3f}s), "
-          f"耗时 {elapsed:.1f}s{short_info}")
+
+    print(f"  ✓ 完成: {len(all_chunks)} chunks, {total_audio_s:.3f}s音频, "
+          f"耗时 {elapsed:.1f}s, 最终RTF: {final_rtf:.2f}{short_info}")
+
+    # ── RTF 逐包汇总 ──
+    if chunk_rtf_log:
+        latencies = [r[2] for r in chunk_rtf_log]
+        if len(chunk_rtf_log) > 1:
+            intervals = [r[3] for r in chunk_rtf_log[1:]]
+            avg_interval_ms = np.mean(intervals) * 1000
+        else:
+            avg_interval_ms = 0
+        print(f"  📊 RTF统计: 首包{latencies[0]:.2f}s | 平均间隔{avg_interval_ms:.0f}ms | 最终RTF{final_rtf:.2f}")
 
     return np.concatenate([full_audio, silence])
 
@@ -190,9 +299,7 @@ def main():
 
     # 测试文本
     test_texts = [
-        "你好，我是钟离，岩王帝君的契约之约。",
-        "今天天气不错，适合出去走走。",
-        "当然可以，让我想想这个问题该怎么回答比较好呢？",
+        "电话号码：1-8-6-1-2-3-4-5-6-7-8，请拨打这个号码。日期是二零二五年六月十二日，星期四下午三点半。价格是十二点九八元，优惠后只要九点九元！问号？感叹号！还有省略号...以及括号（包含的内容）。百分之七十五点五的同学通过了考试。",
     ]
     if args:
         test_texts = [" ".join(args)]

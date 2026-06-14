@@ -6,7 +6,7 @@ import os
 
 
 # 唇形匹配模型接口地址
-url = "http://10.82.1.240:6596/generate_video_from_url"
+url = "http://10.82.1.242:6596/generate_video_from_url"
 
 last_tts_id = -1
 index = 0
@@ -38,7 +38,7 @@ def inference(data_queue, result_queue):
         
         try:
             # 构建流式请求
-            tar_url = f'http://10.82.1.240:6596/generate_stream?audio_url={audio_path}&tts_id=0&sentence_id={sentence_id}'
+            tar_url = f'http://10.82.1.242:6596/generate_stream?audio_url={audio_path}&tts_id=0&sentence_id={sentence_id}'
             with session.get(tar_url, stream=True, timeout=30) as response:
                 response.raise_for_status()
                 

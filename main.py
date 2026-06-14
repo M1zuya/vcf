@@ -13,7 +13,7 @@ import time
 if 'TTS_ENGINE' not in os.environ:
     os.environ['TTS_ENGINE'] = 'fish-s2'  # 默认使用 Fish Speech S2 Pro
 if 'TTS_DEVICE' not in os.environ:
-    os.environ['TTS_DEVICE'] = 'cuda:5'
+    os.environ['TTS_DEVICE'] = 'cuda:1'
 
 # 先设置环境变量，再导入依赖模块
 from fastapi import FastAPI, WebSocket
@@ -309,7 +309,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
         resp = sync_requests.post(
             "http://localhost:11435/v1/chat/completions",
             json={
-                "model": "qwen:7b",
+                "model": "qwen:4b",
                 "messages": [{"role": "user", "content": "预热"}],
                 "stream": False,
                 "keep_alive": "60m",

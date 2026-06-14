@@ -12,7 +12,7 @@ import json
 from datetime import datetime
 
 # Ollama API 配置
-OLLAMA_API_BASE = os.getenv("OLLAMA_API_BASE", "http://10.82.1.242:11435/v1")
+OLLAMA_API_BASE = os.getenv("OLLAMA_API_BASE", "http://localhost:11435/v1")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen:4b")
 
 

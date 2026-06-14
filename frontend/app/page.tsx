@@ -182,7 +182,7 @@ export default function Home() {
   const [isConnected, setIsConnected] = useState(false)
   const [isConnecting, setIsConnecting] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [serverUrl, setServerUrl] = useState("ws://10.82.1.240:14001")
+  const [serverUrl, setServerUrl] = useState("ws://10.82.1.242:14001")
   const [token, setToken] = useState("user-token")
   const [isRecording, setIsRecording] = useState(false)
   const [isMuted, setIsMuted] = useState(false)
@@ -194,8 +194,8 @@ export default function Home() {
   const [frameInterval, setFrameInterval] = useState<number | null>(null)
   const [modelConfig, setModelConfig] = useState<ModelConfig>({
     checkpoint_path:
-      "/home/tianxuze/StyleSync_PyTorch/vh_platform/wav2lip384x384/final_checkpionts/checkpoint_step000690000.pth",
-    face: "/home/tianxuze/StyleSync_PyTorch/vh_platform/wav2lip384x384/temp/123.mp4",
+      "/home/houkunchi/project/vcf/wav2lip384x384/checkpoint_step000690000.pth",
+    face: "/home/houkunchi/project/vcf/wav2lip384x384/123.mp4",
     audio: "",
     outfile: "results/result_voice.mp4",
     static: false,
@@ -1330,7 +1330,7 @@ export default function Home() {
           silenceStartTime.current = Date.now()
         } else if (isSpeaking.current) {
           const silenceDuration = Date.now() - silenceStartTime.current
-          if (silenceDuration > 50) stopRecording()
+          if (silenceDuration > 200) stopRecording()
         }
       }
 

@@ -69,8 +69,8 @@ if hasattr(_ts, 'add_safe_globals'):
     _ts.add_safe_globals(['numpy.core.multiarray.scalar', 'numpy.dtype', 'numpy.ndarray'])
 
 CUDA_AVAILABLE = torch.cuda.is_available() and not os.environ.get("CUDA_VISIBLE_DEVICES", "") == ""
-ASR_DEVICE = "cuda:4"
-TTS_DEVICE = "cuda:5"
+ASR_DEVICE = os.environ.get("ASR_DEVICE", "cuda:0")
+TTS_DEVICE = os.environ.get("TTS_DEVICE", "cuda:0")
 
 # 参考音频路径（用于音色克隆）
 REFERENCE_AUDIO_PATH = os.environ.get("TTS_REF_AUDIO", "").strip() or os.path.join(
@@ -606,26 +606,13 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
     device = TTS_DEVICE if "cuda" in TTS_DEVICE else "cpu"
     SAMPLE_RATE = 44100
 
-    # 分句（首句前3字优先）
+    # 分句（直接整体送入，不做前3字拆分）
     sentences = [text]
-    if not d_xtts_first_sentence_done:
-        d_xtts_first_sentence_done = True
-        if len(text) > 3:
-            sentences = [text[:3], text[3:]]
 
     # 优化后的流式参数（来自 test_fish2 实测）
     STREAM_EVERY = 4       # 每 4 token yield（减少 overhead）
     DECODE_EVERY_N = 8     # 每 8 chunk 解码一次 codec
     FIRST_CHUNK_THRESHOLD = 3  # 首包等 3 chunk（test_fish2 实测：12 tokens 覆盖 ~420ms gap，消除断流）
-
-    # ── 交叉渐变参数 ──
-    # codec 解码帧移不严格对齐 VQ code 边界，硬切会产生电流音。
-    # 每次 yield 时留 OVERLAP 样本作为尾缀，与下一个 chunk 头部做线性交叉渐变。
-    OVERLAP_SAMPLES = 480   # ~10.9ms @44100Hz（约 1 个 codec frame）
-    FADE_OUT = np.linspace(1.0, 0.0, OVERLAP_SAMPLES, dtype=np.float32)
-    FADE_IN = np.linspace(0.0, 1.0, OVERLAP_SAMPLES, dtype=np.float32)
-
-    prev_overlap = None  # 上一个 chunk 的尾部（用于交叉渐变）
 
     try:
         for idx, sentence in enumerate(sentences):
@@ -684,19 +671,6 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
                         new_audio = full_audio[total_audio_samples:].astype(np.float32)
                         total_audio_samples = len(full_audio)
 
-                        # ── 交叉渐变：与上一个 chunk 尾部做 overlap ──
-                        if prev_overlap is not None and len(new_audio) >= OVERLAP_SAMPLES:
-                            new_audio[:OVERLAP_SAMPLES] = (
-                                prev_overlap * FADE_OUT
-                                + new_audio[:OVERLAP_SAMPLES] * FADE_IN
-                            )
-
-                        # 保存当前 chunk 尾部，用于与下一个 chunk 交叉渐变
-                        if len(new_audio) >= OVERLAP_SAMPLES:
-                            prev_overlap = new_audio[-OVERLAP_SAMPLES:].copy()
-                        else:
-                            prev_overlap = None
-
                         chunks_since_decode = 0
                         is_first_decode = False
                         yield SAMPLE_RATE, new_audio
@@ -705,12 +679,6 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
                     if accumulated_codes is not None and chunks_since_decode > 0:
                         full_audio = _s2_codes_to_audio(accumulated_codes)
                         new_audio = full_audio[total_audio_samples:].astype(np.float32)
-
-                        if prev_overlap is not None and len(new_audio) >= OVERLAP_SAMPLES:
-                            new_audio[:OVERLAP_SAMPLES] = (
-                                prev_overlap * FADE_OUT
-                                + new_audio[:OVERLAP_SAMPLES] * FADE_IN
-                            )
 
                         if len(new_audio) > 0:
                             yield SAMPLE_RATE, new_audio

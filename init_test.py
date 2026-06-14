@@ -62,7 +62,7 @@ print(f"   文件存在: {os.path.exists(ref_audio_path)}")
 
 # 6. 尝试初始化
 print("\n5. 尝试初始化OmniVoice...")
-DEVICE = "cuda:6"  # 暂时使用CPU，避免cuDNN问题
+DEVICE = "cuda:1"  # 暂时使用CPU，避免cuDNN问题
 print(f"   使用设备: {DEVICE}")
 
 model_path = default_model_path()

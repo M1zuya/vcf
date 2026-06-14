@@ -9,12 +9,16 @@ import random
 #import re
 import threading
 import time
+import glob
+from scipy.fft import rfft, rfftfreq
 
 # 设置 TTS 引擎（如果未设置环境变量）
 if 'TTS_ENGINE' not in os.environ:
     os.environ['TTS_ENGINE'] = 'fish-s2'  # 默认使用 Fish Speech S2 Pro
 if 'TTS_DEVICE' not in os.environ:
-    os.environ['TTS_DEVICE'] = 'cuda:5'
+    os.environ['TTS_DEVICE'] = 'cuda:3'
+if 'ASR_DEVICE' not in os.environ:
+    os.environ['ASR_DEVICE'] = 'cuda:2'
 
 # 先设置环境变量，再导入依赖模块
 from fastapi import FastAPI, WebSocket
@@ -33,7 +37,7 @@ import queue
 import asyncio
 
 # 在导入 asr_tts2 之前确保环境变量已设置
-from asr_tts2 import asr, unified_stream_tts, warmup_tts_for_serve, prepare_tts_worker, resample_audio_16k, TTS_ENGINE
+from asr_tts2 import asr, unified_stream_tts, warmup_tts_for_serve, prepare_tts_worker, resample_audio_16k, TTS_ENGINE, reset_xtts_first_sentence_flag
 import ssllm2  # 单独导入，避免 asyncio 导入问题
 from inference_invoker import inference  # 导入推理函数
 
@@ -76,49 +80,43 @@ app.add_middleware(
 
 # 流式调用大模型得到结果
 async def ask_llm_by_stream(query, history_messages, max_message_turns, _tts_id, text_queue, response_audios_path, req_timestamp):
-    split_list = ["。", "，", "？", "：", "；", ",", "?", ":", ";", "!", "！", "“", "”", "、", "\n"]
+    """
+    LLM 流式返回后，每遇到标点符号就构成一个小段落，立即送入 TTS 生成音频
+    """
+    split_list = ["。", "，", "？", ",", "?", ":", ";", "!", "！", "\n"]
     collected_messages = []
     sentence_id = 1
-    last_send_time = time.time()  # 添加超时计时器
-    
-    flag = 1
     
     async for chunk in ssllm2.chat_with_stream(query, history_messages, max_message_turns):
-        
-        # # 检查时间戳是否过期
-        # with timestamp_lock:
-        #     if req_timestamp < current_timestamp:
-        #         print(f"LLM生成中断: 请求时间戳{req_timestamp}已过期 (当前{current_timestamp})")
-        #         return
-            
-        # chunk 是一个完整的字符串片段，直接添加到收集列表
         collected_messages.append(chunk)
         
-        # 检查当前收到的chunk是否是完整句子结束符（流式返回中标点通常单独返回）
-        # 如果当前chunk是标点符号，则认为构成完整句子
+        # 每遇到标点符号，就构成一个小段落送入 TTS
         if chunk in split_list:
-            sentence = "".join(collected_messages)
+            sentence = "".join(collected_messages).strip()
             collected_messages.clear()
-            if flag:
-                flag  = 0
-                print(f'开始收到第一段句子:{datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
-            if len(sentence) == 1:
+            if len(sentence) <= 1:
                 continue
+            print(f'[段落] 送入TTS ({len(sentence)}字): {sentence[:50]}... @ {datetime.now().strftime("%H:%M:%S.%f")[:-3]}')
             data = (sentence, _tts_id, response_audios_path, sentence_id, current_timestamp)
             try:
-                # 使用带超时的 put，如果队列满了等 0.1 秒，给 TTS 一点处理时间
                 text_queue.put(data, timeout=0.1)
             except queue.Full:
-                # 如果等了 0.1 秒还是满的，说明 TTS 真的卡住了，丢弃最旧的数据
                 if not text_queue.empty():
                     text_queue.get()
                 text_queue.put_nowait(data)
-            
-            # 减少日志频率，只在 DEBUG 模式下打印
-            # print(f'加入tts队列：{data[0]}, 时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
             sentence_id += 1
-            # 添加延迟，避免队列积压
-            #time.sleep(0.1)
+
+    # LLM 流式结束：剩余文本作为最后一段送入 TTS
+    remaining = "".join(collected_messages).strip()
+    if remaining:
+        print(f'[末段] 送入TTS ({len(remaining)}字): {remaining[:50]}... @ {datetime.now().strftime("%H:%M:%S.%f")[:-3]}')
+        data = (remaining, _tts_id, response_audios_path, sentence_id, current_timestamp)
+        try:
+            text_queue.put(data, timeout=0.1)
+        except queue.Full:
+            if not text_queue.empty():
+                text_queue.get()
+            text_queue.put_nowait(data)
 
     print('大模型调用结束')
 
@@ -191,6 +189,7 @@ async def asr_process(websocket: WebSocket, token: str):
             
             yyend = time.time()
             print(f"处理结束: {datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}")
+            print(f"asr结果:{bart_res}")
             print(f"音频处理时间: {yyend - yystart}")
 
             # ------------------------------------------------------------
@@ -209,7 +208,6 @@ async def asr_process(websocket: WebSocket, token: str):
                 #print(f"新请求开始, 时间戳: {req_timestamp})
             
             # 重置 TTS 首句标记，准备新一轮对话
-            from asr_tts2 import reset_xtts_first_sentence_flag
             reset_xtts_first_sentence_flag()
 
             while not audio_queue.empty():
@@ -302,9 +300,9 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
         import requests as sync_requests
         start_time = time.time()
         resp = sync_requests.post(
-            "http://10.82.1.242:11435/v1/chat/completions",
+            "http://localhost:11435/v1/chat/completions",
             json={
-                "model": "qwen:4b",
+                "model": "qwen:7b",
                 "messages": [{"role": "user", "content": "预热"}],
                 "stream": False,
                 "keep_alive": "60m",
@@ -337,7 +335,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
             warmup_tts_for_serve()
         
         # 额外预热：生成一个短音频确保完全加载
-        warmup_text = "你好"
+        warmup_text = "电话号码：1-8-6-1-2-3-4-5-6-7-8。"
         print(f"预热文本: {warmup_text}")
         start_time = time.time()
         for sr, audio_chunk in unified_stream_tts(warmup_text):
@@ -370,9 +368,6 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
         th2 = threading.Thread(target=tts_thread, args=(stop_event,))
         th2.start()
 
-        # ★ 截取音频：累积所有推送给前端的 PCM int16 原始字节
-        captured_audio_bytes = []
-
         try:
             frame_time = 1.0 / 30
             last_time = time.time()
@@ -395,8 +390,6 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                     if wavs is not None:
                         flag = True
                         audio_pcm = base64.b64decode(wavs)
-                        captured_audio_bytes.append(audio_pcm)  # ★ 截取保存
-                        print(f'[capture] 截取音频块 {len(audio_pcm)} bytes @ {datetime.now().strftime("%H:%M:%S.%f")[:-3]}')
                         await websocket.send_bytes(
                             b'\x02' + audio_pcm
                         )
@@ -435,41 +428,6 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
             while not text_queue.empty():
                 text_queue.get()
             print('queue cleared')
-
-            # ★ 保存截取的音频到本地 wav 文件
-            # 注意：每个 chunk 是完整的 WAV 文件（含文件头），需要解析后提取 PCM 拼接
-            if captured_audio_bytes:
-                try:
-                    all_pcm_segments = []
-                    out_dir = os.path.join(base_dir, 'test_fish_output')
-                    os.makedirs(out_dir, exist_ok=True)
-                    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-
-                    for i, wav_chunk in enumerate(captured_audio_bytes):
-                        buf = io.BytesIO(wav_chunk)
-                        wav_sr, wav_data = wavfile.read(buf)
-                        print(f'[capture]   chunk #{i}: sr={wav_sr}, shape={wav_data.shape}, '
-                              f'dtype={wav_data.dtype}, {len(wav_data)/wav_sr:.3f}s')
-                        # 确保单声道
-                        if wav_data.ndim > 1:
-                            wav_data = wav_data[:, 0]
-                        all_pcm_segments.append(wav_data)
-
-                    if all_pcm_segments:
-                        full_audio = np.concatenate(all_pcm_segments, axis=0)
-                        captured_path = os.path.join(out_dir, f'captured_audio_{ts}.wav')
-                        wavfile.write(captured_path, 16000, full_audio)
-                        duration = len(full_audio) / 16000
-                        print(f'[capture] ★★★★★ 音频已保存: {captured_path}')
-                        print(f'[capture]    句子数={len(captured_audio_bytes)}, '
-                              f'total_samples={len(full_audio)}, {duration:.3f}s')
-                except Exception as save_e:
-                    print(f'[capture] 保存音频失败: {save_e}')
-                    import traceback as tb
-                    tb.print_exc()
-            else:
-                print('[capture] 未截取到任何音频数据')
-
 
     def put_data_thread(stop_event):
         # 创建静音音频
@@ -618,7 +576,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
             print(f"{TTS_ENGINE.upper()} TTS初始化完成！耗时: {warmup_time:.2f}秒")
             
             # Fish Speech S2 额外预热：生成一句话确保缓存就绪
-            warmup_text = "我是钟离，岩王帝君的契约之约。"
+            warmup_text = "电话号码：1-8-6-1-2-3-4-5-6-7-8，请拨打这个号码。日期是二零二五年六月十二日。"
             warmup_start = time.time()
             n = 0
             for sr, audio_chunk in unified_stream_tts(warmup_text):
@@ -631,33 +589,55 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
             print(f"{TTS_ENGINE.upper()}额外预热完成！首包 {n} 块, 耗时: {warmup_end:.3f}s")
         except Exception as e:
             print(f"{TTS_ENGINE.upper()} TTS初始化失败: {e}")
+
         while not stop_event.is_set():
             if not audio_flag.value:
                 print('tts_thread killed by audio_flag')
                 break
             if not text_queue.empty():
                 sentence, _tts_id, response_audios_path, sentence_id, current_timestamp = text_queue.get()
-                #print(f'取到{sentence}')
                 
                 tts_start_time = time.time()
                 sr = 44100  # Fish Speech S2 codec 默认采样率
                 first_chunk = True
                 chunk_index = 1
                 tts_interrupted = False
+                
                 try:
-                    for sr, audio_chunk in unified_stream_tts(sentence):
+                    reset_xtts_first_sentence_flag()
+                    
+                    # peek-last 遍历生成器，识别最后一个 chunk 以做增强淡出
+                    def _peek_last(gen):
+                        it = iter(gen)
+                        try:
+                            cur_sr, cur_audio = next(it)
+                        except StopIteration:
+                            return
+                        for nxt in it:
+                            yield cur_sr, cur_audio, False
+                            cur_sr, cur_audio = nxt
+                        yield cur_sr, cur_audio, True
+                    
+                    for gen_sr, audio_chunk, is_last in _peek_last(unified_stream_tts(sentence)):
                         if first_chunk:
                             first_chunk_time = time.time() - tts_start_time
                             print(f'---------------------{TTS_ENGINE.upper()}首包延迟: {first_chunk_time:.2f}秒 --------------------')
                             first_chunk = False
                         
-                        audio_chunk = resample_audio_16k(audio_chunk, sr)
+                        # ── 重采样 44100 → 16000 ──
+                        audio_chunk = resample_audio_16k(audio_chunk, gen_sr)
                         sr = 16000
-                        # 末尾淡出，避免 chunk 结束时波形截断产生咔嚓音
-                        fade_len = min(int(0.02 * sr), len(audio_chunk) // 3)  # 20ms
-                        if fade_len > 0:
-                            fade_env = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
-                            audio_chunk[-fade_len:] = audio_chunk[-fade_len:] * fade_env
+                        
+                        # ── 末 chunk 淡出，避免 chunk 结束时波形截断产生咔嚓音 ──
+                        if is_last:
+                            fade_len = min(int(0.08 * sr), len(audio_chunk) // 2)
+                            if fade_len > 0:
+                                t = np.linspace(0, 1, fade_len, dtype=np.float32)
+                                fade_env = np.exp(-t * 5)
+                                audio_chunk[-fade_len:] = audio_chunk[-fade_len:] * fade_env
+                                force_zero = min(8, len(audio_chunk))
+                                audio_chunk[-force_zero:] = 0.0
+                        
                         if tts_id.value != _tts_id:
                             print("TTS中途中断")
                             tts_interrupted = True
@@ -667,8 +647,9 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         os.makedirs(os.path.dirname(chunk_audio_path), exist_ok=True)
                         wavfile.write(chunk_audio_path, 16000, audio_chunk)
                         audio_queue.put((_tts_id, chunk_audio_path, sentence, audio_chunk, chunk_index, current_timestamp))
-                        print(f'---------------------put audio_queue 时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]} --------------------')
+                        #print(f'---------------------put audio_queue [{chunk_index}] {len(audio_chunk)}smp/{len(audio_chunk)/16000:.3f}s @ {datetime.now().strftime("%H:%M:%S.%f")[:-3]}')
                         chunk_index += 1
+                    
                     # 句子结束后添加静音停顿，形成自然的句间间隔
                     if not tts_interrupted:
                         silence_samples = int(16000 * 0.2)  # 200ms
@@ -678,24 +659,25 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         wavfile.write(silence_path, 16000, silence.reshape(-1, 1))
                         audio_queue.put((_tts_id, silence_path, sentence, silence, chunk_index, current_timestamp))
                         chunk_index += 1
+
+
                 except Exception as e:
                     print(f"TTS生成失败: {e}")
                     retry_interrupted = False
                     try:
                         print("重试TTS生成...")
-                        for sr, audio_chunk in unified_stream_tts(sentence):
+                        reset_xtts_first_sentence_flag()
+                        for gen_sr, audio_chunk in unified_stream_tts(sentence):
                             if tts_id.value != _tts_id:
                                 print("TTS重试中途中断")
                                 retry_interrupted = True
                                 break
-                            audio_chunk = resample_audio_16k(audio_chunk, sr)
-                            # 末尾淡出，避免 chunk 结束时波形截断产生咔嚓音
-                            fade_len = min(int(0.02 * 16000), len(audio_chunk) // 3)
-                            if fade_len > 0:
-                                fade_env = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
-                                audio_chunk[-fade_len:] = audio_chunk[-fade_len:] * fade_env
+
+                            # ── 重采样 ──
+                            audio_chunk = resample_audio_16k(audio_chunk, gen_sr)
                             audio_queue.put((_tts_id, None, sentence, audio_chunk, chunk_index, current_timestamp))
                             chunk_index += 1
+
                         # 重试成功也添加句间停顿
                         if not retry_interrupted:
                             silence = np.zeros(int(16000 * 0.2), dtype=np.float32)
@@ -706,15 +688,173 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         continue
                 
                 tts_time = time.time() - tts_start_time
-                print(f'---------------------{TTS_ENGINE.upper()}生成时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]} --------------------')
-                print(f'---------------------{TTS_ENGINE.upper()}生成耗时: {tts_time:.1f} 秒--------------------')
-                print(f'---------------------生成文本 {sentence} --------------------')
+                print(f'---------------------{TTS_ENGINE.upper()}耗时: {tts_time:.1f}s | {chunk_index-1} chunks')
+                print(f'---------------------文本: {sentence}')
             else:
                 # 避免CPU忙等
                 time.sleep(0.01)
 
 
     uvicorn.run(app=app, host="0.0.0.0", port=port, access_log=False)
+
+# ── WAV 音频诊断功能（从 test_fish2.py 集成） ──────────────────
+
+def diagnose_wav(wav_path: str, prev_wav: str = None, next_wav: str = None):
+    """
+    诊断 WAV 文件的音频质量问题，重点检测擦音问题和拼接处跳变。
+    
+    分析内容：
+    1. 基本信息（采样率、时长、通道数）
+    2. DC 偏移检测
+    3. 峰值分析（检测削波/失真）
+    4. 波形跳变检测（相邻样本差分）
+    5. 高频能量分析（擦音特征）
+    6. 末尾截断检测
+    7. 与相邻 chunk 的拼接处分析（如果提供了 prev_wav/next_wav）
+    """
+    print(f"\n{'=' * 60}")
+    print(f"  WAV 音频诊断: {os.path.basename(wav_path)}")
+    print(f"{'=' * 60}")
+
+    if not os.path.exists(wav_path):
+        print(f"  文件不存在: {wav_path}")
+        return
+
+    sr, data = wavfile.read(wav_path)
+
+    # 转换为 float32 归一化到 [-1, 1]
+    if data.dtype == np.int16:
+        audio = data.astype(np.float32) / 32768.0
+    elif data.dtype == np.int32:
+        audio = data.astype(np.float32) / 2147483648.0
+    else:
+        audio = data.astype(np.float32)
+
+    if len(audio.shape) > 1:
+        audio = audio[:, 0]
+
+    n = len(audio)
+    duration = n / sr
+
+    print(f"  采样率: {sr} Hz, 时长: {duration:.3f}s ({duration*1000:.1f}ms)")
+
+    # ── 1. DC 偏移 ──
+    dc_offset = np.mean(audio)
+    print(f"  DC 偏移: {dc_offset:.6f} ({dc_offset*100:.3f}%)",
+          "  ⚠️" if abs(dc_offset) > 0.01 else "  ✓")
+
+    # ── 2. 峰值分析 ──
+    peak = np.max(np.abs(audio))
+    print(f"  峰值: {peak*100:.2f}%",
+          "  🔴 削波!" if peak >= 0.99 else ("  ⚠️ 偏高" if peak >= 0.95 else "  ✓"))
+
+    clip_samples = np.sum(np.abs(audio) >= 0.99)
+    if clip_samples > 0:
+        print(f"  削波样本: {clip_samples} ({clip_samples/n*100:.3f}%)")
+
+    # ── 3. 波形跳变检测 ──
+    diff = np.abs(np.diff(audio))
+    max_diff = np.max(diff)
+    mean_diff = np.mean(diff)
+    std_diff = np.std(diff)
+    jump_threshold = mean_diff + 5 * std_diff
+    abnormal_jumps = np.sum(diff > jump_threshold)
+
+    print(f"  波形跳变: 最大={max_diff*100:.3f}%, 平均={mean_diff:.6f}, 异常跳变数={abnormal_jumps}",
+          "  ⚠️" if abnormal_jumps > 10 else "  ✓")
+
+    if abnormal_jumps > 0:
+        severe_jumps = np.where(diff > jump_threshold)[0]
+        for i, idx in enumerate(severe_jumps[:3]):
+            print(f"    跳变 [{i+1}] @{idx/sr*1000:.1f}ms: {diff[idx]:.4f}")
+
+    # ── 4. 频谱分析（擦音特征） ──
+    n_fft = min(2048, n)
+    spectrum = np.abs(rfft(audio[:n - n % n_fft], n=n_fft))
+    freqs = rfftfreq(n_fft, 1/sr)
+
+    low_energy = np.sum(spectrum[(freqs >= 100) & (freqs < 1000)]**2)
+    mid_energy = np.sum(spectrum[(freqs >= 1000) & (freqs < 3000)]**2)
+    high_energy = np.sum(spectrum[(freqs >= 3000) & (freqs < 8000)]**2)
+    very_high_energy = np.sum(spectrum[(freqs >= 8000)]**2)
+    total_energy = low_energy + mid_energy + high_energy + very_high_energy
+
+    if total_energy > 0:
+        fricative_ratio = (high_energy + very_high_energy) / total_energy
+        print(f"  频谱能量: 低:{low_energy/total_energy*100:.0f}% 中:{mid_energy/total_energy*100:.0f}% "
+              f"高:{high_energy/total_energy*100:.0f}% 极高:{very_high_energy/total_energy*100:.0f}%",
+              "  🔴 擦音!" if fricative_ratio > 0.5 else ("  ⚠️ 偏高" if fricative_ratio > 0.3 else "  ✓"))
+
+    # ── 5. 末尾截断检测 ──
+    tail_check = min(int(0.03 * sr), n)
+    tail_samples = audio[-tail_check:]
+    tail_mean = np.mean(np.abs(tail_samples))
+    tail_peak = np.max(np.abs(tail_samples))
+    
+    print(f"  末尾(30ms): 均值={tail_mean:.6f}, 峰值={tail_peak:.6f}",
+          "  ✓ 已淡出" if tail_mean < 0.001 and tail_peak < 0.01 else
+          "  🔴 截断!" if tail_mean > 0.05 else "  ⚠️ 有残留")
+
+    # ── 6. 拼接处分析 ──
+    if prev_wav and os.path.exists(prev_wav):
+        _, prev_data = wavfile.read(prev_wav)
+        if prev_data.dtype == np.int16:
+            prev_audio = prev_data.astype(np.float32) / 32768.0
+        else:
+            prev_audio = prev_data.astype(np.float32)
+        if len(prev_audio.shape) > 1:
+            prev_audio = prev_audio[:, 0]
+        if len(prev_audio) > 0:
+            jump_at_join = abs(audio[0] - prev_audio[-1])
+            print(f"  与前个拼接: 跳变={jump_at_join*100:.1f}%",
+                  "  🔴 跳变!" if jump_at_join > 0.1 else ("  ⚠️" if jump_at_join > 0.01 else "  ✓"))
+
+    if next_wav and os.path.exists(next_wav):
+        _, next_data = wavfile.read(next_wav)
+        if next_data.dtype == np.int16:
+            next_audio = next_data.astype(np.float32) / 32768.0
+        else:
+            next_audio = next_data.astype(np.float32)
+        if len(next_audio.shape) > 1:
+            next_audio = next_audio[:, 0]
+        if len(next_audio) > 0:
+            jump_at_join = abs(next_audio[0] - audio[-1])
+            print(f"  与后个拼接: 跳变={jump_at_join*100:.1f}%",
+                  "  🔴 跳变!" if jump_at_join > 0.1 else ("  ⚠️" if jump_at_join > 0.01 else "  ✓"))
+
+    # ── 总结 ──
+    issues = []
+    if abs(dc_offset) > 0.01: issues.append("DC偏移")
+    if peak >= 0.99: issues.append("削波")
+    if abnormal_jumps > 10: issues.append(f"异常跳变({abnormal_jumps}处)")
+    if total_energy > 0 and (high_energy + very_high_energy) / total_energy > 0.5:
+        issues.append("擦音")
+    if tail_mean > 0.05: issues.append("末尾截断")
+    print(f"  {'='*56}")
+    print(f"  {'发现问题: ' + ', '.join(issues) if issues else '未发现明显问题'}")
+    print()
+
+
+def diagnose_wav_auto(wav_dir: str, chunk_idx: int = None, sentence_idx: int = None):
+    """自动诊断目录下的一系列 chunk 文件"""
+    pattern = os.path.join(wav_dir, "*.wav")
+    chunks = sorted(glob.glob(pattern))
+    
+    if not chunks:
+        print(f"在 {wav_dir} 中未找到 WAV 文件")
+        return
+    
+    print(f"找到 {len(chunks)} 个 WAV 文件")
+    for i, chunk_path in enumerate(chunks):
+        basename = os.path.basename(chunk_path)
+        if sentence_idx is not None and not basename.startswith(f"s{sentence_idx:02d}"):
+            continue
+        if chunk_idx is not None and f"_{chunk_idx}." not in basename and f"_{chunk_idx:03d}" not in basename:
+            continue
+        prev_wav = chunks[i-1] if i > 0 else None
+        next_wav = chunks[i+1] if i < len(chunks)-1 else None
+        diagnose_wav(chunk_path, prev_wav, next_wav)
+
 
 def signal_handler(sig, frame):
     print('Ctrl+C detected, exiting...')
