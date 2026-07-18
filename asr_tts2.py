@@ -19,6 +19,7 @@ import os
 import sys
 import time
 import re
+import json
 from pathlib import Path
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -44,6 +45,13 @@ import torchaudio
 import warnings
 
 warnings.filterwarnings("ignore")
+
+# ═══════════════════════════════════════════════════════════════
+# 设置默认 CUDA 设备，避免在 cuda:0 上创建不必要的 CUDA Context
+# ═══════════════════════════════════════════════════════════════
+_default_cuda = os.environ.get("TTS_DEVICE", "cuda:4")
+if _default_cuda.startswith("cuda"):
+    torch.cuda.set_device(int(_default_cuda.split(":")[1]))
 
 # ═══════════════════════════════════════════════════════════════
 # 【加速】TF32 + cudnn.benchmark
@@ -95,16 +103,72 @@ _s2_model = None          # DualARTransformer
 _s2_decode_fn = None      # decode_one_token 函数
 _s2_codec = None          # DAC codec 模型
 _s2_prompt_tokens = None  # 参考音频编码后的 VQ tokens (torch.Tensor)
+_s2_tail_silence_codes = None  # 一次预编码的真实静音 codec tokens（句尾自然衰减）
 _asr_model = None
 _tts_ready = False
 _resample_warmed = False
 d_xtts_first_sentence_done = False  # 保持兼容命名
+_tts_inference_warmed = False  # 推理预热是否完成（防止重复预热）
 
 # 【优化】缓存 system prompt 编码结果，避免每次推理都重新构建 Conversation + deepcopy + encode
 # _s2_cached_system_prompt: (encoded_tensor, audio_masks, audio_parts)
 # _s2_cached_system_len: system prompt 的 token 长度（用于拼接 user text）
 _s2_cached_system_prompt = None
 _s2_cached_system_len = 0
+
+# CUDA Graph 重新编译检测
+# torch.compile(reduce-overhead) 在遇到新的 tensor shape 时会触发重新编译
+# 通过监控 torch._dynamo.utils.counters 来检测编译事件
+try:
+    import torch._dynamo.utils as _dynamo_utils
+    _ = _dynamo_utils.counters["frames"]["total"]  # 确保计数器已初始化
+    _dynamo_counters_available = True
+except (ImportError, AttributeError, KeyError):
+    _dynamo_utils = None
+    _dynamo_counters_available = False
+# 标记首次编译是否已完成（预热后才开始检测重新编译）
+_s2_first_compile_done = False
+
+# 诊断模式：设为 True 后，每次 TTS 会保存 «一次性全量解码» 和 «流式增量解码» 两份 WAV，
+# 用于对比判断问题是在 S2 codes 生成还是 codec 解码
+def _estimate_dac_decoder_left_context_codes(codec) -> int:
+    """Estimate the causal DAC decoder left context in codec-token units.
+
+    For the Fish-S2 modded DAC used here:
+      - one causal Conv1d(k=7) runs before upsampling;
+      - DecoderBlock rates are normally [8, 8, 4, 2];
+      - each block has ConvTranspose1d(k=2*stride, stride=stride), then
+        three causal residual Conv1d(k=7) layers with dilations [1, 3, 9];
+      - one final causal Conv1d(k=7) runs at waveform rate.
+
+    That works out to about 18.4 codec tokens for the default rates, so the
+    streaming window uses ceil(context) plus a small safety margin.
+    """
+    rates = getattr(codec, "decoder_rates", None) or [8, 8, 4, 2]
+    context = 6.0  # initial causal Conv1d(k=7)
+    step = 1.0
+    for stride in rates:
+        context += step  # ConvTranspose(k=2s,s=s) can touch one previous step
+        step /= float(stride)
+        context += 6.0 * (1 + 3 + 9) * step
+    context += 6.0 * step  # final causal Conv1d(k=7)
+    return max(1, int(math.ceil(context)))
+
+
+_S2_DIAGNOSTIC_MODE = os.environ.get("FISH_S2_TAIL_DIAG", "0").lower() in {"1", "true", "yes", "on"}
+_S2_DIAGNOSTIC_LIMIT = max(0, int(os.environ.get("FISH_S2_TAIL_DIAG_LIMIT", "1")))
+_s2_diag_counter = 0
+_S2_CODEC_TAIL_SILENCE_ENABLED = os.environ.get(
+    "FISH_S2_CODEC_TAIL_SILENCE", "1"
+).lower() in {"1", "true", "yes", "on"}
+_S2_CODEC_TAIL_SILENCE_SEC = max(
+    0.0, float(os.environ.get("FISH_S2_CODEC_TAIL_SILENCE_SEC", "0.300"))
+)
+# These tokens are decoded as future context for the final playable silence,
+# then withheld from playback.  The sweep found four codec tokens sufficient.
+_S2_CODEC_TAIL_RIGHT_CONTEXT_CODES = max(
+    0, int(os.environ.get("FISH_S2_CODEC_TAIL_RIGHT_CONTEXT_CODES", "4"))
+)
 
 
 def reset_xtts_first_sentence_flag():
@@ -122,21 +186,42 @@ def resample_audio_16k(audio: np.ndarray, sample_rate: int) -> np.ndarray:
     down = sample_rate // g
     # 边界 reflect padding 消除 FIR 滤波器首尾振铃效应
     pad_len = min(512, len(audio) // 2)
+    audio = np.asarray(audio, dtype=np.float32)
     if pad_len > 0:
-        padded = np.pad(audio.astype(np.float64), (pad_len, pad_len), mode='reflect')
+        padded = np.pad(audio, (pad_len, pad_len), mode='reflect')
         resampled = sps.resample_poly(padded, up, down)
         trim = int(pad_len * up / down)
         return resampled[trim:-trim].astype(np.float32)
-    return sps.resample_poly(audio.astype(np.float64), up, down).astype(np.float32)
+    return sps.resample_poly(audio, up, down).astype(np.float32)
 
 
 # ============================================================
 # Fish Speech S2 初始化
 # ============================================================
 
+def _remove_all_weight_norm(module: torch.nn.Module):
+    """
+    递归移除 module 中所有 weight_norm parametrization。
+    weight_norm 是训练优化，推理时不需要；且其内部 hook 依赖 tensor version
+    counter，与 @torch.inference_mode() 冲突导致报错。
+    """
+    from torch.nn.utils.parametrize import remove_parametrizations
+    removed = 0
+    for sub in module.modules():
+        if hasattr(sub, 'parametrizations'):
+            for pname in list(sub.parametrizations.keys()):
+                try:
+                    remove_parametrizations(sub, pname)
+                    removed += 1
+                except (ValueError, KeyError):
+                    pass
+    if removed > 0:
+        print(f"    ✓ 移除了 {removed} 处 weight_norm parametrization")
+
+
 def _init_fish_s2():
     """初始化 Fish Speech S2 Pro 模型（DualARTransformer + DAC Codec）"""
-    global _s2_model, _s2_decode_fn, _s2_codec, _s2_prompt_tokens
+    global _s2_model, _s2_decode_fn, _s2_codec, _s2_prompt_tokens, _s2_tail_silence_codes
 
     if _s2_model is not None:
         return
@@ -183,7 +268,8 @@ def _init_fish_s2():
         print("    ✓ tokenizer 手动加载完成")
 
     # [加速] int8 weight-only 权重量化（省 2x 显存带宽，实测 RTF 提升 37%）
-    if torch.cuda.is_available():
+    int8_enabled = os.environ.get("FISH_S2_INT8", "1").lower() in {"1", "true", "yes", "on"}
+    if torch.cuda.is_available() and int8_enabled:
         try:
             from tools.llama.quantize import WeightOnlyInt8QuantHandler
             t_quant = time.time()
@@ -195,11 +281,14 @@ def _init_fish_s2():
             print(f"    ✓ int8 量化完成 ({time.time() - t_quant:.1f}s, Linear weights: bf16 → int8)")
         except Exception as e:
             print(f"    ⚠ int8 量化跳过: {e}")
+    elif torch.cuda.is_available():
+        print("    ℹ int8 量化已关闭（FISH_S2_INT8=1 可重新启用）")
 
     # [加速] torch.compile decode_one_token with reduce-overhead
     # reduce-overhead 模式内部使用 CUDA Graph 消除 kernel launch overhead
     # 这对自回归 decode 循环（>50 次相同 shape 调用）效果显著，预期 30-50% 加速
-    if torch.cuda.is_available():
+    compile_enabled = os.environ.get("FISH_S2_COMPILE", "1").lower() in {"1", "true", "yes", "on"}
+    if torch.cuda.is_available() and compile_enabled:
         t_compile = time.time()
         compiled_fn = torch.compile(
             _s2_decode_fn,
@@ -210,6 +299,8 @@ def _init_fish_s2():
         _s2_model._original_decode_one_token = _s2_decode_fn
         _s2_decode_fn = compiled_fn
         print(f"    ✓ torch.compile(reduce-overhead) 完成 ({time.time() - t_compile:.1f}s)")
+    elif torch.cuda.is_available():
+        print("    ℹ torch.compile 已关闭（FISH_S2_COMPILE=0）；Fish-S2 实时模式默认开启 compile")
     else:
         print(f"    ⚠ torch.compile 跳过（需要 CUDA）")
 
@@ -244,7 +335,9 @@ def _init_fish_s2():
         torch.cuda.empty_cache()
         print(f"    ✓ 已清理 CUDA 缓存")
     
-    # 如果 GPU 显存不足，使用 CPU 加载
+    # Keep the codec on the same precision selected for the semantic model.
+    # The tuned realtime version uses bfloat16 by default on RTX 4090, which is
+    # more stable than forcing float16 while retaining the same memory class.
     try:
         _s2_codec = load_codec_model(codec_path, device, precision)
         print(f"    ✓ Codec 加载完成 (GPU), 耗时 {time.time() - t0:.1f}s")
@@ -252,6 +345,10 @@ def _init_fish_s2():
         print(f"    ⚠ GPU 显存不足，使用 CPU 加载...")
         _s2_codec = load_codec_model(codec_path, "cpu", torch.float32)
         print(f"    ✓ Codec 加载完成 (CPU), 耗时 {time.time() - t0:.1f}s")
+
+    # Do this during warmup, never on the live sentence-completion path.
+    _s2_tail_silence_codes = None
+    _prepare_s2_tail_silence_codes(_TTS_SAMPLE_RATE)
 
     # ---- 3. 编码参考音频为 VQ tokens ----
     print("  [3/4] 编码参考音频...")
@@ -270,99 +367,8 @@ def _init_fish_s2():
     # 【重要】必须在预热之前执行，否则 _s2_generate_fast 会因缓存未初始化而失败
     _build_system_prompt_cache(device)
 
-    # ---- 5. 完整推理流程预热 ----
-    # ✅ 关键优化：在预热阶段完整跑通推理流程，确保所有编译和 kernel 初始化都完成
-    print("  [5/5] 完整推理流程预热（确保首次推理零延迟）...")
-    t0 = time.time()
-    
-    # ✅ 关键：在预热前临时设置 _tts_ready = True，允许调用 _fish_s2_stream_tts
-    global _tts_ready
-    _tts_ready_temp = _tts_ready  # 保存原始状态
-    _tts_ready = True  # 临时设置为就绪，允许预热调用
-    
-    try:
-        # 5.1: 预热 _s2_encode_user_text（tokenization + tensor 拼接）
-        print("    [5.1] 预热文本编码...")
-        _s2_encode_user_text("你好")
-        _s2_encode_user_text("你好，我是钟离")  # 预热不同长度
-        
-        # 5.2: 预热完整推理流程（关键！必须完整跑通 generate + decode）
-        print("    [5.2] 预热完整 TTS 推理流程...")
-        
-        # ✅ 关键：预热时必须模拟真实测试场景（包括首句逻辑）
-        global d_xtts_first_sentence_done
-        original_flag = d_xtts_first_sentence_done
-        
-        # 预热场景 1: 首句（会触发分句逻辑）
-        print("    [5.2.1] 预热首句场景（触发分句逻辑）...")
-        d_xtts_first_sentence_done = False  # 模拟首句
-        
-        # 使用与测试相同的文本：7字（会触发分句：前3字 + 剩余4字）
-        warmup_text_1 = "你好，我是钟离"
-        print(f"      文本: '{warmup_text_1}' ({len(warmup_text_1)}字)")
-        
-        warmup_chunks_1 = []
-        for sr, audio_chunk in _fish_s2_stream_tts(warmup_text_1):
-            warmup_chunks_1.append(audio_chunk)
-            # ✅ 强制同步，确保生成器完全执行
-            if "cuda" in device:
-                torch.cuda.synchronize()
-        
-        print(f"      ✓ 生成 {len(warmup_chunks_1)} 个块, 总长度 {sum(len(c) for c in warmup_chunks_1)} 采样点")
-        
-        # 预热场景 2: 非首句（不触发分句逻辑）
-        print("    [5.2.2] 预热非首句场景（正常路径）...")
-        # d_xtts_first_sentence_done 现在应该是 True
-        
-        warmup_text_2 = "我是钟离，岩王帝君的契约之约"
-        warmup_chunks_2 = []
-        for sr, audio_chunk in _fish_s2_stream_tts(warmup_text_2):
-            warmup_chunks_2.append(audio_chunk)
-            if "cuda" in device:
-                torch.cuda.synchronize()
-        
-        print(f"      ✓ 生成 {len(warmup_chunks_2)} 个块")
-        
-        # 预热场景 3: 极短文本（2字，不触发分句）
-        print("    [5.2.3] 预热极短文本场景（2字）...")
-        d_xtts_first_sentence_done = False  # 重置，模拟新的首句
-        
-        warmup_text_3 = "你好"
-        warmup_chunks_3 = []
-        for sr, audio_chunk in _fish_s2_stream_tts(warmup_text_3):
-            warmup_chunks_3.append(audio_chunk)
-            if "cuda" in device:
-                torch.cuda.synchronize()
-        
-        print(f"      ✓ 生成 {len(warmup_chunks_3)} 个块")
-        
-        # ✅ 恢复原始状态
-        d_xtts_first_sentence_done = original_flag
-        
-        total_chunks = len(warmup_chunks_1) + len(warmup_chunks_2) + len(warmup_chunks_3)
-        print(f"    ✓ 完整推理预热完成（共 {total_chunks} 个块）")
-        
-        # 5.3: 预热 codec 解码（用真实形状的 codes）
-        print("    [5.3] 预热 codec 解码...")
-        dummy_codes = torch.randint(0, 4096, (4, 100), device=device)  # 100 个 token
-        _s2_codes_to_audio(dummy_codes)
-        
-        # ✅ 最终同步
-        if "cuda" in device:
-            torch.cuda.synchronize()
-            print("    ✓ CUDA 最终同步完成")
-        
-        print(f"    ✓ 完整推理预热完成, 总耗时 {time.time() - t0:.1f}s")
-        
-    except Exception as e:
-        print(f"    ⚠ 完整推理预热失败（将延迟到首次推理时编译）: {e}")
-        import traceback
-        traceback.print_exc()
-    
-    finally:
-        # ✅ 保持 _tts_ready = True，确保后续可以正常调用
-        _tts_ready = True
-        print("    ✓ _tts_ready 已设置为 True")
+    # ---- 5. 推理流程预热 ----
+    warmup_tts_inference()
     
     print("=== Fish Speech S2 Pro 初始化完成 ===\n")
 
@@ -536,16 +542,163 @@ def _s2_generate_one(text: str, max_new_tokens: int = None) -> torch.Tensor:
         raise RuntimeError("Fish Speech S2 未生成任何 codes")
 
 
+@torch.no_grad()
 def _s2_codes_to_audio(codes: torch.Tensor) -> np.ndarray:
     """将 VQ codes 解码为音频波形"""
-    from fish_speech.models.text2semantic.inference import decode_to_audio
-    
-    # 动态检测 codec 的设备
     codec_device = next(_s2_codec.parameters()).device
-    
-    # 将 codes 放到与 codec 相同的设备
-    audio = decode_to_audio(codes.to(codec_device), _s2_codec)
-    return audio.float().cpu().numpy()
+    audio = _s2_codec.from_indices(codes[None].to(codec_device))
+    return audio[0, 0].float().cpu().numpy()
+
+
+@torch.inference_mode()
+def _prepare_s2_tail_silence_codes(sample_rate: int = 44100):
+    """Pre-encode real zero-amplitude audio once for natural terminal decay.
+
+    Codec token 0 is not necessarily silence.  Encoding zeros through the same
+    DAC gives the decoder the token sequence it expects at the end of speech,
+    allowing its convolutional state to decay instead of being cut by PCM.
+    """
+    global _s2_tail_silence_codes
+    if not _S2_CODEC_TAIL_SILENCE_ENABLED or _S2_CODEC_TAIL_SILENCE_SEC <= 0:
+        return None
+    if _s2_tail_silence_codes is not None:
+        return _s2_tail_silence_codes
+    if _s2_codec is None:
+        raise RuntimeError("DAC codec is not initialized")
+
+    codec_device = next(_s2_codec.parameters()).device
+    codec_dtype = next(_s2_codec.parameters()).dtype
+    codec_hop = int(getattr(_s2_codec, "hop_length", 2048))
+    playable_silence_samples = max(
+        1, int(round(sample_rate * _S2_CODEC_TAIL_SILENCE_SEC))
+    )
+    def _encode_zero_codes(num_samples: int):
+        silence_wave = torch.zeros(
+            (1, 1, num_samples), device=codec_device, dtype=codec_dtype
+        )
+        silence_lengths = torch.tensor(
+            [num_samples], device=codec_device, dtype=torch.long
+        )
+        indices, lengths = _s2_codec.encode(silence_wave, silence_lengths)
+        return indices[0, :, : int(lengths[0].item())]
+
+    # First preserve an exact 300ms playable tail.  Then append exactly four
+    # separately encoded zero tokens.  Those final tokens are decoder context
+    # only, so their duration cannot leak into the audible pause.
+    playable_codes = _encode_zero_codes(playable_silence_samples)
+    if _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES > 0:
+        context_codes = _encode_zero_codes(
+            max(1, _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES * codec_hop)
+        )
+        if context_codes.size(1) < _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES:
+            raise RuntimeError("DAC returned insufficient terminal right-context codes")
+        _s2_tail_silence_codes = torch.cat(
+            (playable_codes, context_codes[:, :_S2_CODEC_TAIL_RIGHT_CONTEXT_CODES]), dim=1
+        ).detach().clone()
+    else:
+        _s2_tail_silence_codes = playable_codes.detach().clone()
+    count = _s2_tail_silence_codes.size(1)
+    print(
+        f"  ✓ codec 句尾静音已预编码: {count} codes "
+        f"(playable ~{_S2_CODEC_TAIL_SILENCE_SEC * 1000:.0f}ms, "
+        f"right-context={_S2_CODEC_TAIL_RIGHT_CONTEXT_CODES} codes)"
+    )
+    return _s2_tail_silence_codes
+
+
+@torch.inference_mode()
+def _save_s2_tail_diagnostic(speech_codes, streamed_chunks, sample_rate: int = 44100):
+    """Save one same-codec-code tail A/B/C diagnostic without touching playback."""
+    global _s2_diag_counter
+    if not _S2_DIAGNOSTIC_MODE or _s2_diag_counter >= _S2_DIAGNOSTIC_LIMIT:
+        return
+    if speech_codes is None or speech_codes.size(1) == 0:
+        return
+    _s2_diag_counter += 1
+
+    try:
+        from scipy.io import wavfile
+
+        diag_dir = os.path.join(
+            _VCF_ROOT,
+            "web_files",
+            "response",
+            "audios",
+            "codec_tail_diagnostics",
+            time.strftime("%Y%m%d%H%M%S") + f"_{_s2_diag_counter:02d}",
+        )
+        os.makedirs(diag_dir, exist_ok=True)
+
+        speech_codes = speech_codes.detach()
+        streamed_audio = (
+            np.concatenate(streamed_chunks).astype(np.float32, copy=False)
+            if streamed_chunks else np.empty(0, dtype=np.float32)
+        )
+        full_audio = _s2_codes_to_audio(speech_codes).astype(np.float32, copy=False)
+
+        # Do not use code index 0 as "silence".  Encode real zero-amplitude
+        # audio with the same DAC so the test uses an actual silence code path.
+        silence_seconds = float(os.environ.get("FISH_S2_TAIL_DIAG_SILENCE_SEC", "0.300"))
+        silence_samples = max(1, int(round(sample_rate * silence_seconds)))
+        codec_device = next(_s2_codec.parameters()).device
+        codec_dtype = next(_s2_codec.parameters()).dtype
+        silence_wave = torch.zeros(
+            (1, 1, silence_samples), device=codec_device, dtype=codec_dtype
+        )
+        silence_lengths = torch.tensor(
+            [silence_samples], device=codec_device, dtype=torch.long
+        )
+        silence_indices, silence_lengths_out = _s2_codec.encode(
+            silence_wave, silence_lengths
+        )
+        silence_codes = silence_indices[0, :, : int(silence_lengths_out[0])]
+        silence_audio = _s2_codes_to_audio(silence_codes).astype(np.float32, copy=False)
+        extended_codes = torch.cat((speech_codes, silence_codes.to(speech_codes.device)), dim=1)
+        silence_tail_audio = _s2_codes_to_audio(extended_codes).astype(np.float32, copy=False)
+
+        outputs = {
+            "stream_window": streamed_audio,
+            "full_decode": full_audio,
+            "silence_only": silence_audio,
+            "silence_tail": silence_tail_audio,
+        }
+        for name, audio in outputs.items():
+            wavfile.write(os.path.join(diag_dir, f"{name}_44k.wav"), sample_rate, audio)
+            wavfile.write(
+                os.path.join(diag_dir, f"{name}_16k_whole.wav"),
+                16000,
+                resample_audio_16k(audio, sample_rate),
+            )
+        np.save(os.path.join(diag_dir, "speech_codes.npy"), speech_codes.detach().cpu().numpy())
+        np.save(os.path.join(diag_dir, "silence_codes.npy"), silence_codes.detach().cpu().numpy())
+
+        def _tail_metrics(audio, sr):
+            x = np.asarray(audio, dtype=np.float32).reshape(-1)
+            tail = x[-min(len(x), int(0.300 * sr)):]
+            diff = np.diff(tail)
+            return {
+                "duration_sec": round(len(x) / sr, 6),
+                "tail_rms": float(np.sqrt(np.mean(tail * tail))) if len(tail) else 0.0,
+                "tail_peak": float(np.max(np.abs(tail))) if len(tail) else 0.0,
+                "tail_max_sample_diff": float(np.max(np.abs(diff))) if len(diff) else 0.0,
+                "last_sample": float(x[-1]) if len(x) else 0.0,
+            }
+
+        metrics = {
+            "sample_rate": sample_rate,
+            "speech_codes_shape": list(speech_codes.shape),
+            "silence_codes_shape": list(silence_codes.shape),
+            "stream_window": _tail_metrics(streamed_audio, sample_rate),
+            "full_decode": _tail_metrics(full_audio, sample_rate),
+            "silence_only": _tail_metrics(silence_audio, sample_rate),
+            "silence_tail": _tail_metrics(silence_tail_audio, sample_rate),
+        }
+        with open(os.path.join(diag_dir, "metrics.json"), "w", encoding="utf-8") as fp:
+            json.dump(metrics, fp, ensure_ascii=False, indent=2)
+        print(f"[codec-tail-diag] saved: {diag_dir}")
+        print(f"[codec-tail-diag] metrics: {json.dumps(metrics, ensure_ascii=False)}")
+    except Exception as exc:
+        print(f"[codec-tail-diag] failed: {exc}")
 
 
 @torch.no_grad()
@@ -598,7 +751,7 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
     - 自适应延迟解码：首包 2 chunk、后续 8 chunk 批量解码
     - stream_every=4 减少 Python yield 开销
     """
-    global d_xtts_first_sentence_done
+    global d_xtts_first_sentence_done, _s2_first_compile_done
 
     if not _tts_ready or _s2_model is None:
         raise RuntimeError("TTS 未预热")
@@ -609,10 +762,24 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
     # 分句（直接整体送入，不做前3字拆分）
     sentences = [text]
 
-    # 优化后的流式参数（来自 test_fish2 实测）
-    STREAM_EVERY = 4       # 每 4 token yield（减少 overhead）
-    DECODE_EVERY_N = 8     # 每 8 chunk 解码一次 codec
-    FIRST_CHUNK_THRESHOLD = 3  # 首包等 3 chunk（test_fish2 实测：12 tokens 覆盖 ~420ms gap，消除断流）
+    # Realtime profile: keep the first packet early and avoid large bursty codec
+    # batches.  The old 3/8 thresholds improved average throughput but created
+    # visible starvation whenever one batch was slow.
+    STREAM_EVERY = int(os.environ.get("FISH_S2_STREAM_EVERY", "4"))
+    DECODE_EVERY_N = int(os.environ.get("FISH_S2_DECODE_EVERY_N", "8"))
+    FIRST_CHUNK_THRESHOLD = int(os.environ.get("FISH_S2_FIRST_CHUNK_THRESHOLD", "3"))
+    CODEC_MODE = os.environ.get("FISH_S2_CODEC_MODE", "window").lower()
+    CODEC_CONTEXT_CODES = _estimate_dac_decoder_left_context_codes(_s2_codec)
+    CODEC_OVERLAP_CODES = int(
+        os.environ.get("FISH_S2_CODEC_OVERLAP_CODES", str(CODEC_CONTEXT_CODES + 5))
+    )
+    CODEC_OVERLAP_CODES = max(CODEC_CONTEXT_CODES, CODEC_OVERLAP_CODES)
+    CODEC_HOP_LENGTH = int(getattr(_s2_codec, "hop_length", 512))
+
+    # 监控 CUDA Graph 重新编译（仅在首次编译完成后检测）
+    compile_frames_before = 0
+    if _dynamo_counters_available and _s2_first_compile_done:
+        compile_frames_before = _dynamo_utils.counters["frames"]["total"]
 
     try:
         for idx, sentence in enumerate(sentences):
@@ -649,8 +816,101 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
 
             accumulated_codes = None
             total_audio_samples = 0
+            emitted_code_count = 0
+            pending_code_chunks = []
             chunks_since_decode = 0
             is_first_decode = True
+            terminal_silence_codes = _s2_tail_silence_codes
+            diagnostic_stream_chunks = (
+                [] if _S2_DIAGNOSTIC_MODE and _s2_diag_counter < _S2_DIAGNOSTIC_LIMIT else None
+            )
+
+            def _flush_pending_codes():
+                nonlocal pending_code_chunks, chunks_since_decode, emitted_code_count
+                if not pending_code_chunks:
+                    return None
+                if len(pending_code_chunks) == 1:
+                    decode_codes = pending_code_chunks[0]
+                else:
+                    decode_codes = torch.cat(pending_code_chunks, dim=1)
+                pending_code_chunks = []
+                chunks_since_decode = 0
+                emitted_code_count += decode_codes.size(1)
+                return _s2_codes_to_audio(decode_codes).astype(np.float32)
+
+            def _flush_accumulated_codes():
+                nonlocal total_audio_samples, chunks_since_decode, emitted_code_count
+                if accumulated_codes is None:
+                    return None
+                full_audio = _s2_codes_to_audio(accumulated_codes)
+                new_audio = full_audio[total_audio_samples:].astype(np.float32)
+                total_audio_samples = len(full_audio)
+                emitted_code_count = accumulated_codes.size(1)
+                chunks_since_decode = 0
+                return new_audio
+
+            def _flush_window_codes(overlap_codes=None, right_context_codes=0):
+                nonlocal chunks_since_decode, emitted_code_count, total_audio_samples
+                if accumulated_codes is None:
+                    return None
+
+                total_codes = accumulated_codes.size(1)
+                # Decode through the right-context tokens, but do not emit their
+                # samples.  This is used only on the final flush; normal chunks
+                # remain right_context_codes=0 and are emitted immediately.
+                output_end_code = max(
+                    emitted_code_count, total_codes - max(0, right_context_codes)
+                )
+                new_code_count = output_end_code - emitted_code_count
+                if new_code_count <= 0:
+                    chunks_since_decode = 0
+                    return None
+
+                # Sliding-window DAC decode:
+                #   decode only the left context required by the causal DAC
+                #   decoder plus newly generated codes, then discard the context
+                #   audio.  This preserves boundary quality without repeatedly
+                #   re-decoding the full sentence as it grows.
+                decode_overlap_codes = (
+                    CODEC_OVERLAP_CODES if overlap_codes is None else overlap_codes
+                )
+                window_start_code = max(0, emitted_code_count - decode_overlap_codes)
+                decode_codes = accumulated_codes[:, window_start_code:]
+                window_audio = _s2_codes_to_audio(decode_codes).astype(np.float32)
+
+                overlap_codes = max(0, emitted_code_count - window_start_code)
+                if overlap_codes <= 0:
+                    start_sample = 0
+                else:
+                    # Use the DAC's real prefix length instead of assuming
+                    # overlap_codes * hop_length.  The modded DAC has causal
+                    # transpose-conv boundary trimming, so the simple linear
+                    # estimate can leave overlap audio in the suffix and cause
+                    # audible repetition on long text.
+                    prefix_codes = accumulated_codes[:, window_start_code:emitted_code_count]
+                    prefix_audio = _s2_codes_to_audio(prefix_codes)
+                    start_sample = len(prefix_audio)
+                    start_sample = max(0, min(start_sample, len(window_audio)))
+
+                if output_end_code == total_codes:
+                    end_sample = len(window_audio)
+                else:
+                    output_codes = accumulated_codes[:, window_start_code:output_end_code]
+                    end_sample = len(_s2_codes_to_audio(output_codes))
+                    end_sample = max(start_sample, min(end_sample, len(window_audio)))
+
+                new_audio = window_audio[start_sample:end_sample]
+                emitted_code_count = output_end_code
+                total_audio_samples += len(new_audio)
+                chunks_since_decode = 0
+                return new_audio
+
+            def _flush_codec(right_context_codes=0):
+                if CODEC_MODE == "incremental":
+                    return _flush_pending_codes()
+                if CODEC_MODE == "cumulative":
+                    return _flush_accumulated_codes()
+                return _flush_window_codes(CODEC_OVERLAP_CODES, right_context_codes)
 
             for response in generator:
                 if response.action == "sample":
@@ -662,32 +922,72 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
                         accumulated_codes = codes
                     else:
                         accumulated_codes = torch.cat([accumulated_codes, codes], dim=1)
-
+                    if CODEC_MODE == "incremental":
+                        pending_code_chunks.append(codes)
                     chunks_since_decode += 1
 
                     threshold = FIRST_CHUNK_THRESHOLD if is_first_decode else DECODE_EVERY_N
                     if chunks_since_decode >= threshold:
-                        full_audio = _s2_codes_to_audio(accumulated_codes)
-                        new_audio = full_audio[total_audio_samples:].astype(np.float32)
-                        total_audio_samples = len(full_audio)
-
-                        chunks_since_decode = 0
+                        # Window mode keeps overlap context for the DAC while
+                        # avoiding a full sentence re-decode on every packet.
+                        new_audio = _flush_codec()
                         is_first_decode = False
-                        yield SAMPLE_RATE, new_audio
+                        if new_audio is not None and len(new_audio) > 0:
+                            if diagnostic_stream_chunks is not None:
+                                diagnostic_stream_chunks.append(new_audio.copy())
+                            yield SAMPLE_RATE, new_audio
 
                 elif response.action == "next":
-                    if accumulated_codes is not None and chunks_since_decode > 0:
-                        full_audio = _s2_codes_to_audio(accumulated_codes)
-                        new_audio = full_audio[total_audio_samples:].astype(np.float32)
+                    # `next` is the generator's explicit end-of-text signal.
+                    # It arrives without waiting for another semantic chunk, so
+                    # appending cached silence here adds no look-ahead latency.
+                    # It only lets the causal DAC flush its own natural tail.
+                    terminal_tail_appended = False
+                    if terminal_silence_codes is not None and accumulated_codes is not None:
+                        tail_codes = terminal_silence_codes.to(
+                            device=accumulated_codes.device,
+                            dtype=accumulated_codes.dtype,
+                        )
+                        accumulated_codes = torch.cat((accumulated_codes, tail_codes), dim=1)
+                        if CODEC_MODE == "incremental":
+                            pending_code_chunks.append(tail_codes)
+                        terminal_tail_appended = True
+                        print(
+                            f"  [TTS] codec terminal tail: {tail_codes.size(1)} silence codes appended"
+                        )
 
-                        if len(new_audio) > 0:
+                    # Flush even when the prior speech batch was already sent:
+                    # in that case the only new material is the codec tail.
+                    if chunks_since_decode > 0 or terminal_tail_appended:
+                        new_audio = _flush_codec(
+                            _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES
+                            if terminal_tail_appended
+                            else 0
+                        )
+                        if new_audio is not None and len(new_audio) > 0:
+                            if diagnostic_stream_chunks is not None:
+                                diagnostic_stream_chunks.append(new_audio.copy())
                             yield SAMPLE_RATE, new_audio
+
+            if diagnostic_stream_chunks is not None:
+                _save_s2_tail_diagnostic(accumulated_codes, diagnostic_stream_chunks, SAMPLE_RATE)
 
     except Exception as e:
         print(f"❌ Fish-S2 生成错误: {e}")
         import traceback
         traceback.print_exc()
         raise
+    finally:
+        # 检测 CUDA Graph 是否发生了重新编译
+        if _dynamo_counters_available and _s2_first_compile_done:
+            compile_frames_after = _dynamo_utils.counters["frames"]["total"]
+            if compile_frames_after > compile_frames_before:
+                print(f"  [TTS] ⚠ CUDA Graph 需要重新编译 (新增 {compile_frames_after - compile_frames_before} 次编译, "
+                      f"文本长度: {len(text)} 字)")
+
+        # 标记首次编译已完成（预热后再检测）
+        if not _s2_first_compile_done:
+            _s2_first_compile_done = True
 
 
 def unified_stream_tts(text: str, spk_id: str | None = None):
@@ -715,12 +1015,131 @@ def _fish_s2_stream_tts_zeroshot(text: str):
 
 
 # ============================================================
+# 独立推理预热函数（所有预热位置统一调用，内部防重复）
+# ============================================================
+
+# 预热文本列表：覆盖不同文本长度，确保 CUDA Graph 针对各 prompt 长度完成编译
+_WARMUP_TEXTS = [
+    "你好。",  # 极短应答：2~5 字
+    "我明白你的意思。",  # 短句：8~15 字
+    "这个问题需要分两步来看。",  # 常见一句话：20~30 字
+    "如果我们希望实时性更稳定，就要让音频链路始终保持领先。",  # 较长语义段：40~60 字
+    "吾乃东坡先生，平生最爱江上清风与山间明月。今日与诸位闲谈诗文，不求字字惊人，只愿把胸中一点旷达之意慢慢说尽。",  # 长段兜底：80~120 字
+]
+
+
+def warmup_tts_inference():
+    """
+    TTS 推理预热：用多种文本长度完整跑通流式 TTS pipeline，
+    触发 torch.compile(reduce-overhead) 的 CUDA Graph 编译，
+    确保后续首次真实请求不会被编译延迟阻塞。
+    
+    关键：不同文本 → 不同 prompt 长度 → 不同 prefill tensor shape
+    → torch.compile(dynamic=False) 需要为每种 shape 单独编译 CUDA Graph。
+    预热用多种长度覆盖典型输入范围，避免生产环境遇到首包 14s 编译尖刺。
+    """
+    global _tts_inference_warmed, _tts_ready, _s2_first_compile_done
+    
+    if _tts_inference_warmed:
+        return
+    
+    if _s2_model is None:
+        print("  [预热] TTS 模型未加载，跳过推理预热")
+        return
+    
+    print("  [预热] 完整 TTS 推理流程（多文本长度覆盖）...")
+    t0 = time.time()
+    device = TTS_DEVICE if "cuda" in TTS_DEVICE else "cpu"
+    
+    # 临时确保 _tts_ready = True（可能在 _init_fish_s2 中被调用时还不为 True）
+    was_ready = _tts_ready
+    _tts_ready = True
+    
+    # 记录编译计数器初始值
+    compile_before = 0
+    if _dynamo_counters_available:
+        compile_before = _dynamo_utils.counters["frames"]["total"]
+    
+    try:
+        # ── 1. 预热文本编码（不同长度覆盖不同 tensor shape） ──
+        print("    [预热/1] 文本编码...")
+        for text in _WARMUP_TEXTS:
+            _s2_encode_user_text(text)
+        
+        # ── 2. 预热 codec 解码（用实际的 codebook 维度） ──
+        print("    [预热/2] Codec 解码...")
+        try:
+            num_cb = 1 + _s2_codec.quantizer.quantizer.n_codebooks  # 语义+声学
+        except Exception:
+            num_cb = 10  # fallback
+        dummy_codes = torch.randint(0, 1024, (num_cb, 100), device=device)
+        _s2_codes_to_audio(dummy_codes)
+        # 再加一组不同长度的
+        dummy_codes2 = torch.randint(0, 1024, (num_cb, 200), device=device)
+        _s2_codes_to_audio(dummy_codes2)
+        if "cuda" in device:
+            torch.cuda.synchronize()
+        
+        # ── 3. 用多种长度文本完整跑流式 TTS ──
+        #     每次完整消费整个 streaming generator，不只取首包
+        #     这样会触发 prefill + incremental decode 两个阶段的 CUDA Graph 编译
+        print("    [预热/3] 流式 TTS（多文本长度）...")
+        total_chunks = 0
+        total_audio_ms = 0
+        for idx, text in enumerate(_WARMUP_TEXTS):
+            t_text = time.time()
+            chunk_count = 0
+            for sr, audio_chunk in _fish_s2_stream_tts(text):
+                chunk_count += 1
+                total_audio_ms += len(audio_chunk) / sr * 1000
+                # 首包只同步 GPU 确保 prefill 编译完成
+                if chunk_count == 1 and "cuda" in device:
+                    torch.cuda.synchronize()
+                # 不 break，完整消费所有 chunk 以预热 incremental decode
+            total_chunks += chunk_count
+            if "cuda" in device:
+                torch.cuda.synchronize()
+            # 用 len(text) 估算 tokens（中文每字约 10.5 tokens）
+            est_tokens = int(len(text) * 10.5)
+            print(f"      [{idx+1}/{len(_WARMUP_TEXTS)}] \"{text}\" "
+                  f"→ {chunk_count} chunks, ~{est_tokens} tokens, "
+                  f"{time.time() - t_text:.1f}s")
+        
+        # ── 4. 检查编译活动 ──
+        if _dynamo_counters_available:
+            compile_after = _dynamo_utils.counters["frames"]["total"]
+            compile_new = compile_after - compile_before
+            if compile_new > 0:
+                print(f"    [预热/info] torch.compile 捕获了 {compile_new} 个新 frame "
+                      f"(CUDA Graph 编译完成)")
+        
+        # 标记首次编译已完成，生产路径不再监控
+        _s2_first_compile_done = True
+        
+        if "cuda" in device:
+            torch.cuda.synchronize()
+        
+        total_time = time.time() - t0
+        print(f"    ✓ 推理预热完成: {len(_WARMUP_TEXTS)} 种文本长度, "
+              f"{total_chunks} chunks, ~{total_audio_ms:.0f}ms 音频, "
+              f"耗时 {total_time:.1f}s")
+        
+        _tts_inference_warmed = True
+    except Exception as e:
+        print(f"    ⚠ 推理预热失败: {e}")
+        import traceback
+        traceback.print_exc()
+    finally:
+        _tts_ready = was_ready  # 恢复原状态
+
+
+# ============================================================
 # 预热接口（保持与原有接口兼容）
 # ============================================================
 
 def warmup_tts_for_serve(ref_audio: str | None = None) -> None:
     """TTS 预热入口（在子进程中调用）"""
-    global REFERENCE_AUDIO_PATH, _tts_ready, _s2_model, _s2_codec, _s2_prompt_tokens
+    global REFERENCE_AUDIO_PATH, _tts_ready, _s2_model, _s2_codec, _s2_prompt_tokens, _s2_tail_silence_codes
     global _s2_cached_system_prompt, _s2_cached_system_len
 
     if _tts_ready:
@@ -731,6 +1150,7 @@ def warmup_tts_for_serve(ref_audio: str | None = None) -> None:
     _s2_model = None
     _s2_codec = None
     _s2_prompt_tokens = None
+    _s2_tail_silence_codes = None
     _s2_cached_system_prompt = None
     _s2_cached_system_len = 0
 

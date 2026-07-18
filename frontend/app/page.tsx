@@ -167,55 +167,89 @@ declare global {
   }
 }
 
+// Leave enough true-peak headroom for browser resampling and AAC screen
+// recording. Audio chunks remain strictly sequential; no overlap/crossfade is
+// introduced, so their duration and A/V timing stay unchanged.
+const AUDIO_OUTPUT_GAIN = 0.82
+
 // 定义帧和音频的接口
 interface FrameData {
   blob: Blob
   url: string
   hasAudio: boolean
   audioData?: Uint8Array
+  audioPacket?: PendingAudioPacket
   decodedAudioBuffer?: AudioBuffer // 预解码的音频缓冲，播放时无需再 decodeAudioData
   isSilent?: boolean
   audioId?: string // 用于标识帧属于哪个音频组
+  segmentId?: string
+  frameIndex?: number
+}
+
+interface MediaMeta {
+  tts_id?: number
+  turn_id?: number
+  segment_id?: string
+  sentence_id?: number
+  chunk_index?: number
+  frame_index?: number
+  is_first_frame?: boolean
+}
+
+interface PendingAudioPacket {
+  data: Uint8Array
+  buffer: AudioBuffer | null
+  decodePromise?: Promise<AudioBuffer | null>
+  id: string
+  meta?: MediaMeta
 }
 
 export default function Home() {
   const [isConnected, setIsConnected] = useState(false)
   const [isConnecting, setIsConnecting] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [serverUrl, setServerUrl] = useState("ws://10.82.1.242:14001")
+  const [serverUrl, setServerUrl] = useState("ws://localhost:14001")
   const [token, setToken] = useState("user-token")
   const [isRecording, setIsRecording] = useState(false)
   const [isMuted, setIsMuted] = useState(false)
   const [subtitle, setSubtitle] = useState("")
   const [isAudioPlaying, setIsAudioPlaying] = useState(false)
-  const [currentImageUrl, setCurrentImageUrl] = useState<string | null>(null)
   const [showVisualizer, setShowVisualizer] = useState(false)
   const [audioData, setAudioData] = useState<Float32Array | null>(null)
   const [frameInterval, setFrameInterval] = useState<number | null>(null)
   const [modelConfig, setModelConfig] = useState<ModelConfig>({
-    checkpoint_path:
-      "/home/houkunchi/project/vcf/wav2lip384x384/checkpoint_step000690000.pth",
-    face: "/home/houkunchi/project/vcf/wav2lip384x384/123.mp4",
+    avatar_id: "sushi_musetalk",
+    face: "/home/houkunchi/project/new_vcf/wav2lip384x384/reference videos/4.mp4",
     audio: "",
     outfile: "results/result_voice.mp4",
     static: false,
     fps: 25,
     pads: [0, 15, 0, 0],
     face_det_batch_size: 4,
-    wav2lip_batch_size: 12,
+    musetalk_batch_size: 8,
     resize_factor: 1,
     crop: [0, -1, 0, -1],
     box: [-1, -1, -1, -1],
     rotate: false,
     nosmooth: false,
+    musetalk_host: "10.82.1.240",
+    musetalk_port: "6597",
   })
 
   const { toast } = useToast()
 
   // Refs
   const imageRef = useRef<HTMLImageElement>(null)
+  const currentImageUrl = useRef<string | null>(null)
   const audioSocketRef = useRef<WebSocket | null>(null)
   const videoSocketRef = useRef<WebSocket | null>(null)
+  // WebSocket dispatch does not await async onmessage handlers. Serialize all
+  // audio/image packets so an image can never overtake the preceding audio
+  // decode and trigger a second, out-of-order decode during playback.
+  const videoMessageChain = useRef<Promise<void>>(Promise.resolve())
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const connectionAttemptRef = useRef<number>(0)
+  const manualDisconnectRef = useRef<boolean>(false)
   const audioContext = useRef<AudioContext | null>(null)
   const audioProcessor = useRef<ScriptProcessorNode | null>(null)
   const audioChunks = useRef<Int16Array[]>([])
@@ -225,16 +259,21 @@ export default function Home() {
   const maxRecordTimeout = useRef<NodeJS.Timeout | null>(null)
   const animationFrameRef = useRef<number | null>(null)
   const framesQueue = useRef<FrameData[]>([])
-  const pendingAudioData = useRef<Uint8Array | null>(null)
-  const pendingDecodedAudioBuffer = useRef<AudioBuffer | null>(null) // 预解码的音频缓冲
+  // Keep the payload, decoded buffer and ID in one object so a later audio
+  // packet can never be paired with the preceding packet's decoded buffer.
+  const pendingAudio = useRef<PendingAudioPacket | null>(null)
+  const pendingAudioBySegment = useRef<Map<string, PendingAudioPacket>>(new Map())
+  const playedAudioIds = useRef<Set<string>>(new Set())
   const processingFrame = useRef<boolean>(false)
+  const playbackPrimed = useRef<boolean>(false)
   const lastFrameTime = useRef<number>(0)
   const currentAudio = useRef<HTMLAudioElement | null>(null)
   const audioSourceNode = useRef<AudioBufferSourceNode | null>(null)
-  const audioGainNode = useRef<GainNode | null>(null) // 用于控制淡出，避免 stop() 爆音
+  const audioGainNode = useRef<GainNode | null>(null)
   const audioPlaybackContext = useRef<AudioContext | null>(null)
   const currentAudioId = useRef<string | null>(null)
   const audioPlaybackCount = useRef<number>(0)  // 播放计数，用于定期重置 AudioContext
+  const scheduledEndTime = useRef<number>(0)    // 当前已调度音频的结束时间，用于排队播放避免重叠
   const skippedSilentFrames = useRef<number>(0)
   const skippedSilentVideos = useRef<number>(0)
 
@@ -246,6 +285,27 @@ export default function Home() {
 
   const currentFrameIsSilent = useRef<boolean>(false);
   const currentFrameAudioId = useRef<string | null>(null);
+
+  const ensureAudioOutputGraph = () => {
+    if (!audioPlaybackContext.current || audioPlaybackContext.current.state === "closed") {
+      audioPlaybackContext.current = new (window.AudioContext || window.webkitAudioContext)()
+      audioGainNode.current = null
+    }
+
+    if (!audioGainNode.current) {
+      const masterGain = audioPlaybackContext.current.createGain()
+      masterGain.gain.value = AUDIO_OUTPUT_GAIN
+      // Fixed headroom is transparent: unlike DynamicsCompressorNode it does
+      // not reshape consonant attacks or recover gain across syllable tails.
+      masterGain.connect(audioPlaybackContext.current.destination)
+      audioGainNode.current = masterGain
+    }
+
+    return {
+      context: audioPlaybackContext.current,
+      input: audioGainNode.current,
+    }
+  }
 
   const initialFrames = useRef<FrameData[]>([])
   const cachedFrameCount = useRef<number>(0) // 已缓存的帧数量
@@ -260,6 +320,33 @@ export default function Home() {
   // 生成唯一的音频ID
   const generateAudioId = (): string => {
     return `audio-${Date.now()}-${Math.floor(Math.random() * 1000)}`
+  }
+
+  const segmentKeyFromMeta = (meta?: MediaMeta): string | undefined => {
+    if (!meta) return undefined
+    if (meta.segment_id) return String(meta.segment_id)
+    if (meta.turn_id !== undefined && meta.sentence_id !== undefined && meta.chunk_index !== undefined) {
+      return `${meta.turn_id}:${meta.sentence_id}:${meta.chunk_index}`
+    }
+    return undefined
+  }
+
+  const parseMediaPacket = (data: Uint8Array): { type: number; meta?: MediaMeta; payload: Uint8Array } => {
+    const type = data[0]
+    if ((type === 0x11 || type === 0x12) && data.length >= 5) {
+      const view = new DataView(data.buffer, data.byteOffset + 1, 4)
+      const headerLen = view.getUint32(0, false)
+      const payloadStart = 5 + headerLen
+      if (headerLen > 0 && payloadStart <= data.length) {
+        try {
+          const headerText = new TextDecoder().decode(data.slice(5, payloadStart))
+          return { type, meta: JSON.parse(headerText), payload: data.slice(payloadStart) }
+        } catch (error) {
+          console.error("Failed to parse media packet header:", error)
+        }
+      }
+    }
+    return { type, payload: data.slice(1) }
   }
 
   // 发送队列长度到后端
@@ -386,41 +473,18 @@ export default function Home() {
       //   }
       //   console.log('[AudioContext] 已重置')
       // }
-      // 淡出并停止旧音频，避免波形截断产生爆音
-      if (audioSourceNode.current && audioGainNode.current && audioPlaybackContext.current) {
-        try {
-          const now = audioPlaybackContext.current.currentTime
-          audioGainNode.current.gain.cancelScheduledValues(now)
-          audioGainNode.current.gain.setValueAtTime(audioGainNode.current.gain.value, now)
-          audioGainNode.current.gain.linearRampToValueAtTime(0, now + 0.02) // 20ms 淡出
-          const oldSource = audioSourceNode.current
-          setTimeout(() => {
-            try { oldSource.stop() } catch (e) { /* ignore */ }
-          }, 30) // 等淡出完成后再 stop
-        } catch (e) {
-          try { audioSourceNode.current?.stop() } catch (e2) { /* ignore */ }
-        }
-        audioSourceNode.current = null
-      }
-
       // 创建或重用AudioContext
-      if (!audioPlaybackContext.current) {
-        audioPlaybackContext.current = new (window.AudioContext || window.webkitAudioContext)()
-      }
+      const output = ensureAudioOutputGraph()
 
       // 解码音频数据 — 使用 slice(0) 避免 buffer 偏移问题
-      const audioBuffer = await audioPlaybackContext.current.decodeAudioData(
+      const audioBuffer = await output.context.decodeAudioData(
         audioData.buffer.slice(0) as ArrayBuffer
       )
 
       // 创建音频源，经由 GainNode 接入
-      const source = audioPlaybackContext.current.createBufferSource()
+      const source = output.context.createBufferSource()
       source.buffer = audioBuffer
-      const gain = audioPlaybackContext.current.createGain()
-      gain.gain.value = 1.0
-      source.connect(gain)
-      gain.connect(audioPlaybackContext.current.destination)
-      audioGainNode.current = gain
+      source.connect(output.input)
 
       // 设置事件处理
       source.onended = () => {
@@ -435,8 +499,11 @@ export default function Home() {
       // 保存引用
       audioSourceNode.current = source
 
-      // 开始播放
-      source.start(0)
+      // 排队播放：让音频自然衔接，服务端已做好首尾平滑处理
+      const now = output.context.currentTime
+      const startTime = Math.max(now, scheduledEndTime.current)
+      scheduledEndTime.current = startTime + audioBuffer.duration
+      source.start(startTime)
       setIsAudioPlaying(true)
 
       // 提取音频数据用于可视化
@@ -464,6 +531,7 @@ export default function Home() {
 
         // 创建新的音频元素
         const audio = new Audio()
+        audio.volume = AUDIO_OUTPUT_GAIN
 
         // 设置事件处理器
         audio.oncanplay = () => {
@@ -521,21 +589,19 @@ export default function Home() {
       }
 
       // 创建或重用AudioContext
-      if (!audioPlaybackContext.current) {
-        audioPlaybackContext.current = new (window.AudioContext || window.webkitAudioContext)()
-      }
+      const output = ensureAudioOutputGraph()
 
       // 转换为Float32Array
       const floatData = pcmToFloat32(pcmData)
 
       // 创建音频缓冲区
-      const audioBuffer = audioPlaybackContext.current.createBuffer(1, floatData.length, sampleRate)
+      const audioBuffer = output.context.createBuffer(1, floatData.length, sampleRate)
       audioBuffer.getChannelData(0).set(floatData)
 
       // 创建音频源
-      const source = audioPlaybackContext.current.createBufferSource()
+      const source = output.context.createBufferSource()
       source.buffer = audioBuffer
-      source.connect(audioPlaybackContext.current.destination)
+      source.connect(output.input)
 
       // 设置事件处理
       source.onended = () => {
@@ -563,50 +629,48 @@ export default function Home() {
   }
 
   // 使用预解码的 AudioBuffer 直接播放（无异步延迟）
-  const playFromDecodedBuffer = (audioBuffer: AudioBuffer): boolean => {
+  const playFromDecodedBuffer = (audioBuffer: AudioBuffer, audioId?: string): boolean => {
     try {
-      if (!audioPlaybackContext.current) {
-        audioPlaybackContext.current = new (window.AudioContext || window.webkitAudioContext)()
-      }
+      const output = ensureAudioOutputGraph()
 
-      // 淡出并停止旧音频，避免波形截断产生爆音
-      if (audioSourceNode.current && audioGainNode.current) {
-        try {
-          const now = audioPlaybackContext.current.currentTime
-          audioGainNode.current.gain.cancelScheduledValues(now)
-          audioGainNode.current.gain.setValueAtTime(audioGainNode.current.gain.value, now)
-          audioGainNode.current.gain.linearRampToValueAtTime(0, now + 0.02) // 20ms 淡出
-          const oldSource = audioSourceNode.current
-          setTimeout(() => {
-            try { oldSource.stop() } catch (e) { /* ignore */ }
-          }, 30) // 等淡出完成后再 stop
-        } catch (e) {
-          try { audioSourceNode.current?.stop() } catch (e2) { /* ignore */ }
-        }
-        audioSourceNode.current = null
-      }
-
-      const source = audioPlaybackContext.current.createBufferSource()
+      const source = output.context.createBufferSource()
       source.buffer = audioBuffer
-      const gain = audioPlaybackContext.current.createGain()
-      gain.gain.value = 1.0
-      source.connect(gain)
-      gain.connect(audioPlaybackContext.current.destination)
-      audioGainNode.current = gain
+      source.connect(output.input)
 
       source.onended = () => {
-        setIsAudioPlaying(false)
+        if (output.context.currentTime >= scheduledEndTime.current - 0.02) {
+          setIsAudioPlaying(false)
+        }
         if (audioSourceNode.current === source) {
           audioSourceNode.current = null
         }
+        source.disconnect()
         currentFrameIsSilent.current = false
         currentFrameAudioId.current = null
       }
 
       audioSourceNode.current = source
-      // 使用 currentTime 精确调度，而非 start(0)
-      source.start(audioPlaybackContext.current.currentTime)
+      // Audio is the realtime master clock.  Queue decoded speech immediately
+      // on the AudioContext timeline; video frames follow when they arrive.
+      const now = output.context.currentTime
+      const underrun = scheduledEndTime.current > 0 ? now - scheduledEndTime.current : 0
+      const startLead = scheduledEndTime.current > now ? 0 : 0.03
+      const startTime = Math.max(now + startLead, scheduledEndTime.current)
+      scheduledEndTime.current = startTime + audioBuffer.duration
+      source.start(startTime)
       setIsAudioPlaying(true)
+
+      if (underrun > 0.02) {
+        console.warn(
+          `[audio-clock] underrun before ${audioId || "unknown"}: ${underrun.toFixed(3)}s`
+        )
+      }
+      console.log(
+        `[audio-clock] scheduled ${audioId || "unknown"} ` +
+          `startDelay=${Math.max(0, startTime - now).toFixed(3)}s ` +
+          `duration=${audioBuffer.duration.toFixed(3)}s ` +
+          `queueUntil=${scheduledEndTime.current.toFixed(3)}`
+      )
 
       // 提取音频数据用于可视化
       if (showVisualizer) {
@@ -714,16 +778,46 @@ export default function Home() {
     }
   }
 
-  // 帧率控制：25fps = 40ms/帧，3ms容差避免浏览器计时抖动
+  // Wav2Lip maps audio duration to video at 25 FPS: 0.2s audio -> 5 frames.
+  // Keep the browser clock on the same timeline or video outruns audio by 20%.
   const TARGET_FPS = 25
-  const FRAME_TIME = 1000 / TARGET_FPS // 40ms
-  const TOLERANCE = 3 // 允许3ms容差
+  const FRAME_TIME = 1000 / TARGET_FPS
+  const TOLERANCE = 3
+  const MIN_START_BUFFER = 3 // audio is master; keep video prebuffer small so it follows speech
+  const MAX_FRAME_QUEUE = 75
+  const HARD_MAX_FRAME_QUEUE = 100
+
+  const enqueueFrame = (frame: FrameData) => {
+    framesQueue.current.push(frame)
+    // A Wav2Lip batch arrives as a burst.  Avoid deleting a whole segment when
+    // catching up; that caused paragraph-sized visual jumps.  Prefer shedding
+    // old non-audio frames while preserving the audio anchor frame.
+    while (framesQueue.current.length > HARD_MAX_FRAME_QUEUE) {
+      let dropIndex = framesQueue.current.findIndex((queuedFrame) => !queuedFrame.hasAudio)
+      if (dropIndex < 0) {
+        dropIndex = 0
+      }
+      const stale = framesQueue.current.splice(dropIndex, 1)[0]
+      if (stale) {
+        URL.revokeObjectURL(stale.url)
+      }
+    }
+  }
 
   // 处理帧队列，使用 rAF timestamp 控制 25fps 稳定输出
   const processFrameQueue = (timestamp: number) => {
     if (!isConnected) return
     if (processingFrame.current) return
-    if (framesQueue.current.length === 0) return
+    if (framesQueue.current.length === 0) {
+      playbackPrimed.current = false
+      return
+    }
+
+    if (!playbackPrimed.current) {
+      if (framesQueue.current.length < MIN_START_BUFFER) return
+      playbackPrimed.current = true
+      lastFrameTime.current = timestamp - FRAME_TIME
+    }
 
     // 帧率控制：距离上次播放不足一帧时间则跳过
     const elapsed = timestamp - lastFrameTime.current
@@ -752,20 +846,27 @@ export default function Home() {
       currentFrameAudioId.current = frame.audioId || null;
 
       // 释放之前的URL
-      if (currentImageUrl) {
-        URL.revokeObjectURL(currentImageUrl)
+      if (currentImageUrl.current) {
+        URL.revokeObjectURL(currentImageUrl.current)
       }
 
-      // 设置新的图像
-      setCurrentImageUrl(frame.url)
+      // Update the already-mounted image directly. React state updates for
+      // every JPEG caused the whole page to render on each video frame.
+      if (imageRef.current) {
+        imageRef.current.src = frame.url
+        currentImageUrl.current = frame.url
+      }
 
-      // 如果帧有关联的音频，播放它
-      if (frame.hasAudio && frame.audioData) {
-        const decodedBuf = frame.decodedAudioBuffer || pendingDecodedAudioBuffer.current
+      // Audio normally starts when its packet is decoded.  This block is only
+      // a fallback for legacy packets or decode races where the audio was not
+      // already scheduled by the audio-clock path.
+      if (frame.hasAudio && frame.audioData && frame.audioId && !playedAudioIds.current.has(frame.audioId)) {
+        playedAudioIds.current.add(frame.audioId)
+        const decodedBuf = frame.decodedAudioBuffer || frame.audioPacket?.buffer
         if (decodedBuf) {
-          playFromDecodedBuffer(decodedBuf)
-          pendingDecodedAudioBuffer.current = null
+          playFromDecodedBuffer(decodedBuf, frame.audioId)
         } else {
+          console.warn("Audio reached playback without predecode:", frame.audioId)
           // 降级：异步解码后播放
           tryPlayAudio(frame.audioData).catch((err) => {
             console.error("音频播放异常:", err)
@@ -792,7 +893,7 @@ export default function Home() {
       // 每500毫秒发送一次队列长度
       queueLengthSender.current = setInterval(() => {
         sendQueueLength();
-      }, 500);
+      }, 200);
 
       return () => {
         cancelAnimationFrame(rafId)
@@ -815,17 +916,25 @@ export default function Home() {
   // 清理之前的图片URL
   useEffect(() => {
     return () => {
-      if (currentImageUrl) {
-        URL.revokeObjectURL(currentImageUrl)
+      if (currentImageUrl.current) {
+        URL.revokeObjectURL(currentImageUrl.current)
+        currentImageUrl.current = null
       }
     }
-  }, [currentImageUrl])
+  }, [])
 
   // 在useEffect部分添加权限检查
   // 在现有的useEffect下方添加这个新的useEffect
   useEffect(() => {
     // 检查麦克风权限
     checkMicrophonePermission()
+  }, [])
+
+  // Use the host that served the page. A hard-coded localhost websocket points
+  // at the viewer's PC when the UI is opened through the server IP.
+  useEffect(() => {
+    const wsScheme = window.location.protocol === "https:" ? "wss" : "ws"
+    setServerUrl(`${wsScheme}://${window.location.hostname}:14001`)
   }, [])
 
   // // 处理页面可见性变化 - 防止后台标签页音频暂停
@@ -852,18 +961,44 @@ export default function Home() {
   // Connect to WebSocket servers
   const handleConnect = () => {
     if (isConnected) {
+      manualDisconnectRef.current = true
+      connectionAttemptRef.current += 1
       disconnectSockets()
       return
     }
 
+    manualDisconnectRef.current = false
+    const attempt = ++connectionAttemptRef.current
     setIsConnecting(true)
     setError(null)
+
+    const scheduleReconnect = () => {
+      if (manualDisconnectRef.current || attempt !== connectionAttemptRef.current) return
+      if (reconnectTimerRef.current) return
+      setIsConnected(false)
+      setIsConnecting(true)
+      setError("连接中断，正在自动重连…")
+      framesQueue.current.forEach((frame) => URL.revokeObjectURL(frame.url))
+      framesQueue.current = []
+      playbackPrimed.current = false
+      if (currentImageUrl.current) {
+        URL.revokeObjectURL(currentImageUrl.current)
+        currentImageUrl.current = null
+      }
+      setVideoStarted(false)
+      reconnectTimerRef.current = setTimeout(() => {
+        reconnectTimerRef.current = null
+        handleConnect()
+      }, 1000)
+    }
 
     try {
       // Connect to audio WebSocket
       const audioSocket = new WebSocket(`${serverUrl}/audio/${token}`)
+      audioSocketRef.current = audioSocket
 
       framesQueue.current = []
+      playbackPrimed.current = false
 
       audioSocket.binaryType = "arraybuffer"
 
@@ -873,22 +1008,28 @@ export default function Home() {
         // Connect to video WebSocket after audio is connected
         const videoSocket = new WebSocket(`${serverUrl.replace("14001", "14002")}/video/${token}`)
         videoSocket.binaryType = "arraybuffer"
+        videoSocketRef.current = videoSocket
 
         videoSocket.onopen = () => {
           console.log("Video WebSocket connected")
+          if (attempt !== connectionAttemptRef.current) {
+            videoSocket.close()
+            return
+          }
           setIsConnected(true)
           setIsConnecting(false)
-          videoSocketRef.current = videoSocket
 
           // 预创建 AudioContext，避免首次播放音频时懒创建延迟
-          if (!audioPlaybackContext.current) {
-            audioPlaybackContext.current = new (window.AudioContext || window.webkitAudioContext)()
-          }
+          ensureAudioOutputGraph()
 
           toast({ title: "连接成功", description: "已连接到虚拟人交互系统" })
         }
 
-        videoSocket.onmessage = handleVideoMessage
+        videoSocket.onmessage = (event) => {
+          void handleVideoMessage(event).catch((messageError) => {
+            console.error("Video packet processing failed:", messageError)
+          })
+        }
 
         videoSocket.onerror = (error) => {
           console.error("Video WebSocket error:", error)
@@ -896,16 +1037,20 @@ export default function Home() {
           setIsConnecting(false)
           setIsConnected(false)
           audioSocket.close()
+          scheduleReconnect()
         }
 
         videoSocket.onclose = () => {
           console.log("Video WebSocket closed")
+          if (attempt !== connectionAttemptRef.current) return
           setIsConnected(false)
-          if (audioSocketRef.current?.readyState === WebSocket.OPEN) {
-            audioSocketRef.current.close()
+          if (audioSocket.readyState === WebSocket.OPEN) {
+            audioSocket.close()
           }
           // 清空帧队列
           framesQueue.current = []
+          playbackPrimed.current = false
+          scheduleReconnect()
         }
       }
 
@@ -921,17 +1066,19 @@ export default function Home() {
         setError("Failed to connect to audio server")
         setIsConnecting(false)
         setIsConnected(false)
+        scheduleReconnect()
       }
 
       audioSocket.onclose = () => {
         console.log("Audio WebSocket closed")
+        if (attempt !== connectionAttemptRef.current) return
         setIsConnected(false)
         if (videoSocketRef.current?.readyState === WebSocket.OPEN) {
           videoSocketRef.current.close()
         }
+        scheduleReconnect()
       }
 
-      audioSocketRef.current = audioSocket
       // 在连接成功后发送一次队列长度
       if (isConnected) {
         setTimeout(() => {
@@ -943,11 +1090,18 @@ export default function Home() {
       setError("Failed to establish connection")
       setIsConnecting(false)
       setIsConnected(false)
+      scheduleReconnect()
     }
   }
 
   // Disconnect from WebSocket servers
   const disconnectSockets = () => {
+    manualDisconnectRef.current = true
+    connectionAttemptRef.current += 1
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current)
+      reconnectTimerRef.current = null
+    }
     // 停止队列长度发送定时器
     if (queueLengthSender.current) {
       clearInterval(queueLengthSender.current);
@@ -1004,13 +1158,15 @@ export default function Home() {
       audioPlaybackContext.current.close()
       audioPlaybackContext.current = null
     }
+    audioGainNode.current = null
 
     setIsRecording(false)
 
     // 清理图片URL
-    if (currentImageUrl) {
-      URL.revokeObjectURL(currentImageUrl)
-      setCurrentImageUrl(null)
+    if (currentImageUrl.current) {
+      URL.revokeObjectURL(currentImageUrl.current)
+      currentImageUrl.current = null
+      if (imageRef.current) imageRef.current.src = "/placeholder.svg"
     }
 
     // 停止音频可视化
@@ -1024,15 +1180,19 @@ export default function Home() {
       URL.revokeObjectURL(frame.url)
     })
     framesQueue.current = []
+    playbackPrimed.current = false
 
     // 清理待处理的音频
-    pendingAudioData.current = null
-    pendingDecodedAudioBuffer.current = null
+    pendingAudio.current = null
+    pendingAudioBySegment.current.clear()
+    videoMessageChain.current = Promise.resolve()
     currentAudioId.current = null
+    playedAudioIds.current.clear()
 
     // 重置跳过的静音帧计数
     skippedSilentFrames.current = 0
     skippedSilentVideos.current = 0
+    scheduledEndTime.current = 0
 
     setVideoStarted(false)
     setIsAudioPlaying(false)
@@ -1130,14 +1290,23 @@ export default function Home() {
     }
 
     const data = new Uint8Array(event.data)
+    const packet = parseMediaPacket(data)
+    const meta = packet.meta
+    const segmentKey = segmentKeyFromMeta(meta)
     const messageType = data[0] // 第一个字节是类型
 
-    if (messageType === 0x01) {
+    if (messageType === 0x01 || messageType === 0x12) {
       // 接收图片数据
       try {
-        const imgData = data.slice(1)
+        const imgData = packet.payload
         const imgBlob = new Blob([imgData], { type: "image/jpeg" })
         const imgUrl = URL.createObjectURL(imgBlob)
+        // A frame without audio is still a valid video frame. Idle frames are
+        // intentionally audio-free to keep the mouth still, so the image view
+        // must mount as soon as the first image packet arrives.
+        if (!videoStarted) {
+          setVideoStarted(true)
+        }
         // ⚠️ 缓存第一段视频帧（根据 audioId 判定分组，只缓存一次）
         if (cachedFrameCount.current < 40) {
           // 克隆新的 blob 和 url 防止 revoke 冲突
@@ -1155,35 +1324,43 @@ export default function Home() {
         }
 
         // 检查是否有待处理的音频
-        if (pendingAudioData.current) {
-          // 检测音频是否为静音
-          const isSilent = isSilentAudio(pendingAudioData.current, silenceThreshold)
+        const matchedAudio = segmentKey ? pendingAudioBySegment.current.get(segmentKey) : undefined
+        const audioForFrame = matchedAudio || (!segmentKey ? pendingAudio.current : null)
 
-          // 如果是新的音频，生成新的音频ID
-          if (!currentAudioId.current) {
-            currentAudioId.current = generateAudioId()
-          }
+        // Prefer exact segment binding. The old fallback is kept only for the
+        // legacy 0x01/0x02 packet format where no metadata exists.
+        if (audioForFrame) {
+          // 检测音频是否为静音
+          const isSilent = isSilentAudio(audioForFrame.data, silenceThreshold)
 
           // 创建带音频的帧（携带预解码的 AudioBuffer）
           const frame: FrameData = {
             blob: imgBlob,
             url: imgUrl,
             hasAudio: true,
-            audioData: pendingAudioData.current,
-            decodedAudioBuffer: pendingDecodedAudioBuffer.current || undefined,
+            audioData: audioForFrame.data,
+            audioPacket: audioForFrame,
+            decodedAudioBuffer: audioForFrame.buffer || undefined,
             isSilent: isSilent,
-            audioId: currentAudioId.current,
+            audioId: audioForFrame.id,
+            segmentId: segmentKey,
+            frameIndex: meta?.frame_index,
           }
 
           // 添加到队列
-          framesQueue.current.push(frame)
+          enqueueFrame(frame)
 
           if (isTestMode && isSilent) {
-            console.log(`检测到静音音频，ID: ${currentAudioId.current}`)
+            console.log(`检测到静音音频，ID: ${audioForFrame.id}`)
           }
 
           // 清空待处理的音频数据
-          pendingAudioData.current = null
+          if (segmentKey) {
+            pendingAudioBySegment.current.delete(segmentKey)
+          }
+          if (pendingAudio.current && pendingAudio.current.id === audioForFrame.id) {
+            pendingAudio.current = null
+          }
 
           // 如果是第一帧，标记视频已开始
           if (!videoStarted) {
@@ -1196,48 +1373,75 @@ export default function Home() {
             blob: imgBlob,
             url: imgUrl,
             hasAudio: false,
-            audioId: currentAudioId.current || undefined,
+            audioId: segmentKey || currentAudioId.current || undefined,
+            segmentId: segmentKey,
+            frameIndex: meta?.frame_index,
           }
 
           // 添加到队列
-          framesQueue.current.push(frame)
+          enqueueFrame(frame)
         }
       } catch (error) {
         console.error("处理图片数据出错:", error)
       }
-    } else if (messageType === 0x02) {
+    } else if (messageType === 0x02 || messageType === 0x11) {
       // 接收音频数据
       try {
-        const audioData = data.slice(1)
+        const audioData = packet.payload
         if (audioData.length === 0) return
 
         // 生成新的音频ID
-        currentAudioId.current = generateAudioId()
+        const audioId = segmentKey || generateAudioId()
+        currentAudioId.current = audioId
 
-        // 保存原始数据用于兼容
-        pendingAudioData.current = audioData
+        // Store the complete packet state before decoding. The following image
+        // can therefore bind to this exact audio packet even if decode is still
+        // in flight.
+        const pendingPacket: PendingAudioPacket = { data: audioData, buffer: null, id: audioId, meta }
+        pendingAudio.current = pendingPacket
+        if (segmentKey) {
+          pendingAudioBySegment.current.set(segmentKey, pendingPacket)
+        }
 
         // 立即预解码音频，缓存结果供首帧到达时同步播放
         try {
-          if (!audioPlaybackContext.current) {
-            audioPlaybackContext.current = new (window.AudioContext || window.webkitAudioContext)()
-          }
-          const audioBuffer = await audioPlaybackContext.current.decodeAudioData(
+          const output = ensureAudioOutputGraph()
+          const audioBuffer = await output.context.decodeAudioData(
             audioData.buffer.slice(0) as ArrayBuffer
           )
-          pendingDecodedAudioBuffer.current = audioBuffer
+          if (pendingAudio.current && pendingAudio.current.id === audioId) {
+            pendingAudio.current.buffer = audioBuffer
+          }
+          const mappedPacket = segmentKey ? pendingAudioBySegment.current.get(segmentKey) : undefined
+          if (mappedPacket && mappedPacket.id === audioId) {
+            mappedPacket.buffer = audioBuffer
+          }
+
+          // Schedule speech as soon as it is decoded.  Do not wait for the
+          // corresponding video's first frame; video is allowed to chase/drop,
+          // but audio must remain continuous.
+          if (!playedAudioIds.current.has(audioId)) {
+            playedAudioIds.current.add(audioId)
+            playFromDecodedBuffer(audioBuffer, audioId)
+          }
 
           if (isTestMode) {
             console.log(
-              `音频预解码成功, ID: ${currentAudioId.current}, 时长: ${audioBuffer.duration.toFixed(3)}s`
+              `音频预解码成功, ID: ${audioId}, 时长: ${audioBuffer.duration.toFixed(3)}s`
             )
           }
         } catch (decodeErr) {
           console.error("音频预解码失败:", decodeErr)
-          pendingDecodedAudioBuffer.current = null
+          if (pendingAudio.current && pendingAudio.current.id === audioId) {
+            pendingAudio.current.buffer = null
+          }
+          const mappedPacket = segmentKey ? pendingAudioBySegment.current.get(segmentKey) : undefined
+          if (mappedPacket && mappedPacket.id === audioId) {
+            mappedPacket.buffer = null
+          }
         }
 
-        console.log(`收到音频，等待下一帧关联，ID: ${currentAudioId.current}`)
+        console.log(`收到音频并已按音频主时钟排队播放，ID: ${audioId}`)
 
         // 测试模式下自动下载原始音频
         if (isTestMode) {
@@ -1318,7 +1522,7 @@ export default function Home() {
           sum += Math.abs(channelData[i])
         }
         const avg = sum / channelData.length
-        const isSpeech = avg > 0.005  // 降低阈值，更容易检测到语音
+        const isSpeech = avg > 0.020  // 降低阈值，更容易检测到语音
 
         // 只在检测到语音后才开始保存数据（避免保存全是静音的录音）
         if (isSpeech || isSpeaking.current) {
@@ -1330,7 +1534,7 @@ export default function Home() {
           silenceStartTime.current = Date.now()
         } else if (isSpeaking.current) {
           const silenceDuration = Date.now() - silenceStartTime.current
-          if (silenceDuration > 200) stopRecording()
+          if (silenceDuration > 250) stopRecording()
         }
       }
 
@@ -1476,9 +1680,9 @@ export default function Home() {
           )}
 
           <div className="relative aspect-video bg-black rounded-lg overflow-hidden">
-            {currentImageUrl ? (
+            {videoStarted ? (
               <img
-                src={currentImageUrl || "/placeholder.svg"}
+                src="/placeholder.svg"
                 alt="虚拟人"
                 className="w-full h-full object-contain"
                 ref={imageRef}

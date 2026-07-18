@@ -19,7 +19,7 @@ interface SettingsDialogProps {
 }
 
 export interface ModelConfig {
-  checkpoint_path: string
+  avatar_id: string
   face: string
   audio: string
   outfile: string
@@ -27,12 +27,14 @@ export interface ModelConfig {
   fps: number
   pads: number[]
   face_det_batch_size: number
-  wav2lip_batch_size: number
+  musetalk_batch_size: number
   resize_factor: number
   crop: number[]
   box: number[]
   rotate: boolean
   nosmooth: boolean
+  musetalk_host: string
+  musetalk_port: string
 }
 
 export function SettingsDialog({
@@ -102,18 +104,42 @@ export function SettingsDialog({
               <Input id="token" value={token} onChange={(e) => setToken(e.target.value)} placeholder="user-token" />
               <p className="text-xs text-muted-foreground">用于识别用户的唯一令牌</p>
             </div>
+
+            <div className="border-t pt-4 mt-2">
+              <h4 className="text-sm font-medium mb-2">MuseTalk 唇形服务器</h4>
+              <div className="grid grid-cols-2 gap-2">
+                <div className="grid gap-1">
+                  <Label htmlFor="musetalk_host" className="text-xs">主机地址</Label>
+                  <Input
+                    id="musetalk_host"
+                    value={localConfig.musetalk_host}
+                    onChange={(e) => setLocalConfig({ ...localConfig, musetalk_host: e.target.value })}
+                    placeholder="10.82.1.239"
+                  />
+                </div>
+                <div className="grid gap-1">
+                  <Label htmlFor="musetalk_port" className="text-xs">端口</Label>
+                  <Input
+                    id="musetalk_port"
+                    value={localConfig.musetalk_port}
+                    onChange={(e) => setLocalConfig({ ...localConfig, musetalk_port: e.target.value })}
+                    placeholder="6597"
+                  />
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className="grid gap-2">
             <h3 className="text-lg font-semibold">模型设置</h3>
 
             <div className="grid gap-2">
-              <Label htmlFor="checkpoint_path">模型检查点路径</Label>
+              <Label htmlFor="avatar_id">MuseTalk Avatar ID</Label>
               <Input
-                id="checkpoint_path"
-                value={localConfig.checkpoint_path}
-                onChange={(e) => setLocalConfig({ ...localConfig, checkpoint_path: e.target.value })}
-                placeholder="/path/to/checkpoint.pth"
+                id="avatar_id"
+                value={localConfig.avatar_id}
+                onChange={(e) => setLocalConfig({ ...localConfig, avatar_id: e.target.value })}
+                placeholder="sushi_musetalk"
               />
             </div>
 
@@ -200,15 +226,15 @@ export function SettingsDialog({
             </div>
 
             <div className="grid gap-2">
-              <Label htmlFor="wav2lip_batch_size">Wav2Lip 批处理大小</Label>
+              <Label htmlFor="musetalk_batch_size">MuseTalk 批处理大小</Label>
               <Input
-                id="wav2lip_batch_size"
+                id="musetalk_batch_size"
                 type="number"
-                value={localConfig.wav2lip_batch_size}
+                value={localConfig.musetalk_batch_size}
                 onChange={(e) =>
-                  setLocalConfig({ ...localConfig, wav2lip_batch_size: Number.parseInt(e.target.value) || 12 })
+                  setLocalConfig({ ...localConfig, musetalk_batch_size: Number.parseInt(e.target.value) || 8 })
                 }
-                placeholder="12"
+                placeholder="8"
               />
             </div>
 
