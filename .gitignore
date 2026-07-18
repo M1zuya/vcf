@@ -60,7 +60,35 @@ __pycache__/
 .vscode/
 *.log
 
-# allow key Wav2Lip runtime file
+# track Wav2Lip source code without models or generated media
 !wav2lip384x384/
 wav2lip384x384/*
-!wav2lip384x384/inference_server_v6.py
+!wav2lip384x384/*.py
+!wav2lip384x384/*.md
+!wav2lip384x384/*.txt
+!wav2lip384x384/models/
+wav2lip384x384/models/*
+!wav2lip384x384/models/*.py
+!wav2lip384x384/face_detection/
+wav2lip384x384/face_detection/*
+!wav2lip384x384/face_detection/**/*.py
+!wav2lip384x384/evaluation/
+wav2lip384x384/evaluation/*
+!wav2lip384x384/evaluation/*.py
+wav2lip384x384/__pycache__/
+wav2lip384x384/checkpoints/
+wav2lip384x384/color_checkpoints/
+wav2lip384x384/temp/
+wav2lip384x384/reference videos/
+wav2lip384x384/reference videos talk/
+wav2lip384x384/assets/
+wav2lip384x384/facexlib/
+wav2lip384x384/gfpgan/
+wav2lip384x384/test_results/
+wav2lip384x384/results/
+wav2lip384x384/*.pth
+wav2lip384x384/*.pt
+wav2lip384x384/*.onnx
+wav2lip384x384/*.pb
+wav2lip384x384/*.mp4
+wav2lip384x384/*.wav
