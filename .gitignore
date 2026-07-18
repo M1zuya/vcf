@@ -59,3 +59,8 @@ __pycache__/
 .DS_Store
 .vscode/
 *.log
+
+# allow key Wav2Lip runtime file
+!wav2lip384x384/
+wav2lip384x384/*
+!wav2lip384x384/inference_server_v6.py
