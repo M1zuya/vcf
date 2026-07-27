@@ -104,6 +104,7 @@ _s2_decode_fn = None      # decode_one_token 函数
 _s2_codec = None          # DAC codec 模型
 _s2_prompt_tokens = None  # 参考音频编码后的 VQ tokens (torch.Tensor)
 _s2_tail_silence_codes = None  # 一次预编码的真实静音 codec tokens（句尾自然衰减）
+_s2_tail_right_context_codes = 0  # actual available right-context count
 _asr_model = None
 _tts_ready = False
 _resample_warmed = False
@@ -161,13 +162,39 @@ _s2_diag_counter = 0
 _S2_CODEC_TAIL_SILENCE_ENABLED = os.environ.get(
     "FISH_S2_CODEC_TAIL_SILENCE", "1"
 ).lower() in {"1", "true", "yes", "on"}
+# Terminal zeros provide the decoder's right context.  They are not played as
+# an arbitrary silence: only the first short, naturally-decaying decoder tail
+# after the final speech code is emitted.  Keep the duration setting for
+# backwards-compatible diagnostics, but do not add its samples to the normal
+# playable stream.
 _S2_CODEC_TAIL_SILENCE_SEC = max(
     0.0, float(os.environ.get("FISH_S2_CODEC_TAIL_SILENCE_SEC", "0.300"))
 )
-# These tokens are decoded as future context for the final playable silence,
-# then withheld from playback.  The sweep found four codec tokens sufficient.
+# Offline DAC A/B showed four real zero codes are sufficient; 32 does not
+# improve the boundary but costs extra terminal decoding work.
 _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES = max(
     0, int(os.environ.get("FISH_S2_CODEC_TAIL_RIGHT_CONTEXT_CODES", "4"))
+)
+# Hold one speech code until the generator emits its true terminal `next`.
+# With the 2048 / 44.1 kHz codec hop this is ~46 ms, isolated to the sentence
+# tail and therefore does not add first-packet latency.
+_S2_CODEC_STREAM_HOLDBACK_CODES = max(
+    0, int(os.environ.get("FISH_S2_CODEC_STREAM_HOLDBACK_CODES", "1"))
+)
+# Diagnostic streaming mode: do not decode the newest complete codec batch
+# until the following generator batch (or the terminal `next`) arrives.  This
+# makes the whole final batch available when the terminal right-context codes
+# are appended.  It is deliberately opt-in: it adds one codec-batch of
+# latency, but is the clean way to determine whether a tail artefact can occur
+# anywhere in the final decode batch rather than only in its final code.
+_S2_CODEC_DELAY_FINAL_BATCH = os.environ.get(
+    "FISH_S2_CODEC_DELAY_FINAL_BATCH", "0"
+).strip().lower() in {"1", "true", "yes", "on"}
+# The first ~10 ms after the speech-code boundary contains the DAC's natural
+# state decay; 20 ms gives margin, while the following audio is noise-floor
+# silence.  This is not a PCM fade.
+_S2_CODEC_TAIL_POST_CONTEXT_SEC = max(
+    0.0, float(os.environ.get("FISH_S2_CODEC_TAIL_POST_CONTEXT_SEC", "0.020"))
 )
 
 
@@ -368,7 +395,13 @@ def _init_fish_s2():
     _build_system_prompt_cache(device)
 
     # ---- 5. 推理流程预热 ----
-    warmup_tts_inference()
+    # The model and torch.compile wrapper are already initialized above.
+    # Allow production startup to defer the expensive multi-text graph sweep so
+    # the video WebSocket is not held closed for several minutes.
+    if os.environ.get("SKIP_TTS_COMPILE_WARMUP", "0").lower() in {"1", "true", "yes", "on"}:
+        print("SKIP_TTS_COMPILE_WARMUP=1: deferred multi-text graph warmup")
+    else:
+        warmup_tts_inference()
     
     print("=== Fish Speech S2 Pro 初始化完成 ===\n")
 
@@ -552,14 +585,16 @@ def _s2_codes_to_audio(codes: torch.Tensor) -> np.ndarray:
 
 @torch.inference_mode()
 def _prepare_s2_tail_silence_codes(sample_rate: int = 44100):
-    """Pre-encode real zero-amplitude audio once for natural terminal decay.
+    """Pre-encode terminal zero codes used only as DAC right context.
 
     Codec token 0 is not necessarily silence.  Encoding zeros through the same
-    DAC gives the decoder the token sequence it expects at the end of speech,
-    allowing its convolutional state to decay instead of being cut by PCM.
+    DAC gives the decoder genuine future context at the end of speech.  The
+    context itself is withheld; the caller may emit only its initial natural
+    DAC decay (configured separately, default 20 ms).
     """
-    global _s2_tail_silence_codes
-    if not _S2_CODEC_TAIL_SILENCE_ENABLED or _S2_CODEC_TAIL_SILENCE_SEC <= 0:
+    global _s2_tail_silence_codes, _s2_tail_right_context_codes
+    if not _S2_CODEC_TAIL_SILENCE_ENABLED:
+        _s2_tail_right_context_codes = 0
         return None
     if _s2_tail_silence_codes is not None:
         return _s2_tail_silence_codes
@@ -569,9 +604,6 @@ def _prepare_s2_tail_silence_codes(sample_rate: int = 44100):
     codec_device = next(_s2_codec.parameters()).device
     codec_dtype = next(_s2_codec.parameters()).dtype
     codec_hop = int(getattr(_s2_codec, "hop_length", 2048))
-    playable_silence_samples = max(
-        1, int(round(sample_rate * _S2_CODEC_TAIL_SILENCE_SEC))
-    )
     def _encode_zero_codes(num_samples: int):
         silence_wave = torch.zeros(
             (1, 1, num_samples), device=codec_device, dtype=codec_dtype
@@ -582,26 +614,42 @@ def _prepare_s2_tail_silence_codes(sample_rate: int = 44100):
         indices, lengths = _s2_codec.encode(silence_wave, silence_lengths)
         return indices[0, :, : int(lengths[0].item())]
 
-    # First preserve an exact 300ms playable tail.  Then append exactly four
-    # separately encoded zero tokens.  Those final tokens are decoder context
-    # only, so their duration cannot leak into the audible pause.
-    playable_codes = _encode_zero_codes(playable_silence_samples)
-    if _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES > 0:
-        context_codes = _encode_zero_codes(
-            max(1, _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES * codec_hop)
+    requested_right_context = _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES
+    _s2_tail_right_context_codes = 0
+    if requested_right_context <= 0:
+        return None
+
+    # Some DAC builds return fewer codes at exact hop multiples because of
+    # encoder boundary trimming (4 requested previously became 1).  Grow the
+    # encoded zero waveform until it actually yields the requested count.
+    context_codes = None
+    num_samples = max(1, (requested_right_context + 2) * codec_hop)
+    for attempt in range(5):
+        candidate_codes = _encode_zero_codes(num_samples)
+        available = candidate_codes.size(1)
+        if available >= requested_right_context:
+            context_codes = candidate_codes[:, :requested_right_context]
+            break
+        context_codes = candidate_codes
+        print(
+            f"  ⚠ DAC terminal context attempt {attempt + 1}: requested "
+            f"{requested_right_context} codes, available {available}; expanding input"
         )
-        if context_codes.size(1) < _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES:
-            raise RuntimeError("DAC returned insufficient terminal right-context codes")
-        _s2_tail_silence_codes = torch.cat(
-            (playable_codes, context_codes[:, :_S2_CODEC_TAIL_RIGHT_CONTEXT_CODES]), dim=1
-        ).detach().clone()
-    else:
-        _s2_tail_silence_codes = playable_codes.detach().clone()
+        num_samples *= 2
+
+    available_right_context = min(requested_right_context, context_codes.size(1))
+    if available_right_context < requested_right_context:
+        print(
+            f"  ⚠ DAC terminal context: requested {requested_right_context} codes, "
+            f"available {available_right_context}; using safe reduced context"
+        )
+    _s2_tail_right_context_codes = available_right_context
+    _s2_tail_silence_codes = context_codes[:, :available_right_context].detach().clone()
     count = _s2_tail_silence_codes.size(1)
     print(
-        f"  ✓ codec 句尾静音已预编码: {count} codes "
-        f"(playable ~{_S2_CODEC_TAIL_SILENCE_SEC * 1000:.0f}ms, "
-        f"right-context={_S2_CODEC_TAIL_RIGHT_CONTEXT_CODES} codes)"
+        f"  ✓ codec 句尾右上下文已预编码: {count} codes "
+        f"(right-context={_s2_tail_right_context_codes} codes, "
+        f"natural-tail={_S2_CODEC_TAIL_POST_CONTEXT_SEC * 1000:.0f}ms)"
     )
     return _s2_tail_silence_codes
 
@@ -751,7 +799,7 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
     - 自适应延迟解码：首包 2 chunk、后续 8 chunk 批量解码
     - stream_every=4 减少 Python yield 开销
     """
-    global d_xtts_first_sentence_done, _s2_first_compile_done
+    global d_xtts_first_sentence_done, _s2_first_compile_done, _s2_tail_right_context_codes
 
     if not _tts_ready or _s2_model is None:
         raise RuntimeError("TTS 未预热")
@@ -820,7 +868,13 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
             pending_code_chunks = []
             chunks_since_decode = 0
             is_first_decode = True
+            # In delayed-final-batch diagnostic mode this is the end of the
+            # latest complete batch.  It stays un-emitted until another batch
+            # proves it is not terminal, or until `next` lets us decode it
+            # together with real terminal silence context.
+            deferred_batch_end_code = None
             terminal_silence_codes = _s2_tail_silence_codes
+            diagnostic_speech_codes = None
             diagnostic_stream_chunks = (
                 [] if _S2_DIAGNOSTIC_MODE and _s2_diag_counter < _S2_DIAGNOSTIC_LIMIT else None
             )
@@ -849,18 +903,43 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
                 chunks_since_decode = 0
                 return new_audio
 
-            def _flush_window_codes(overlap_codes=None, right_context_codes=0):
+            def _flush_window_codes(
+                overlap_codes=None,
+                right_context_codes=0,
+                post_context_samples=0,
+                holdback_codes=0,
+                output_end_code_override=None,
+            ):
                 nonlocal chunks_since_decode, emitted_code_count, total_audio_samples
                 if accumulated_codes is None:
                     return None
 
                 total_codes = accumulated_codes.size(1)
-                # Decode through the right-context tokens, but do not emit their
-                # samples.  This is used only on the final flush; normal chunks
-                # remain right_context_codes=0 and are emitted immediately.
-                output_end_code = max(
-                    emitted_code_count, total_codes - max(0, right_context_codes)
-                )
+                # Decode through terminal right-context tokens, but withhold
+                # them from ordinary output.  Normal flushes retain only the
+                # configured one-code terminal holdback.
+                terminal_output_end = total_codes - max(0, right_context_codes)
+                if output_end_code_override is not None:
+                    # A following semantic batch is already present.  Decode
+                    # through it for continuity, but publish only the older
+                    # completed batch.  This branch is used exclusively by
+                    # FISH_S2_CODEC_DELAY_FINAL_BATCH.
+                    output_end_code = min(
+                        max(emitted_code_count, int(output_end_code_override)),
+                        terminal_output_end,
+                    )
+                elif right_context_codes > 0:
+                    # The final flush sees genuine future context.  Release
+                    # the held final speech code, but never release the zero
+                    # context codes themselves as ordinary audio.
+                    output_end_code = max(emitted_code_count, terminal_output_end)
+                else:
+                    # Normal streaming: leave a tiny code tail un-emitted so
+                    # it can later be decoded with terminal right context.
+                    output_end_code = max(
+                        emitted_code_count,
+                        total_codes - max(0, holdback_codes),
+                    )
                 new_code_count = output_end_code - emitted_code_count
                 if new_code_count <= 0:
                     chunks_since_decode = 0
@@ -899,18 +978,36 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
                     end_sample = len(_s2_codes_to_audio(output_codes))
                     end_sample = max(start_sample, min(end_sample, len(window_audio)))
 
+                # On the terminal flush preserve only the measured natural DAC
+                # decay immediately after the true speech-code boundary.  The
+                # remaining zero-context audio stays withheld.
+                if post_context_samples > 0 and right_context_codes > 0:
+                    end_sample = min(len(window_audio), end_sample + post_context_samples)
                 new_audio = window_audio[start_sample:end_sample]
                 emitted_code_count = output_end_code
                 total_audio_samples += len(new_audio)
                 chunks_since_decode = 0
                 return new_audio
 
-            def _flush_codec(right_context_codes=0):
+            def _flush_codec(
+                right_context_codes=0,
+                post_context_samples=0,
+                output_end_code_override=None,
+            ):
                 if CODEC_MODE == "incremental":
                     return _flush_pending_codes()
                 if CODEC_MODE == "cumulative":
                     return _flush_accumulated_codes()
-                return _flush_window_codes(CODEC_OVERLAP_CODES, right_context_codes)
+                return _flush_window_codes(
+                    CODEC_OVERLAP_CODES,
+                    right_context_codes,
+                    post_context_samples,
+                    # When a whole final batch is deferred, no per-code
+                    # holdback is needed: the entire batch remains unseen
+                    # until terminal context is available.
+                    0 if _S2_CODEC_DELAY_FINAL_BATCH else _S2_CODEC_STREAM_HOLDBACK_CODES,
+                    output_end_code_override,
+                )
 
             for response in generator:
                 if response.action == "sample":
@@ -928,14 +1025,30 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
 
                     threshold = FIRST_CHUNK_THRESHOLD if is_first_decode else DECODE_EVERY_N
                     if chunks_since_decode >= threshold:
-                        # Window mode keeps overlap context for the DAC while
-                        # avoiding a full sentence re-decode on every packet.
-                        new_audio = _flush_codec()
-                        is_first_decode = False
-                        if new_audio is not None and len(new_audio) > 0:
-                            if diagnostic_stream_chunks is not None:
-                                diagnostic_stream_chunks.append(new_audio.copy())
-                            yield SAMPLE_RATE, new_audio
+                        if _S2_CODEC_DELAY_FINAL_BATCH:
+                            # The very first completed batch has no successor
+                            # yet, so hold it.  On every later completed batch
+                            # we can safely publish the preceding one.
+                            if deferred_batch_end_code is not None:
+                                new_audio = _flush_codec(
+                                    output_end_code_override=deferred_batch_end_code
+                                )
+                                if new_audio is not None and len(new_audio) > 0:
+                                    if diagnostic_stream_chunks is not None:
+                                        diagnostic_stream_chunks.append(new_audio.copy())
+                                    yield SAMPLE_RATE, new_audio
+                            deferred_batch_end_code = accumulated_codes.size(1)
+                            chunks_since_decode = 0
+                            is_first_decode = False
+                        else:
+                            # Window mode keeps overlap context for the DAC while
+                            # avoiding a full sentence re-decode on every packet.
+                            new_audio = _flush_codec()
+                            is_first_decode = False
+                            if new_audio is not None and len(new_audio) > 0:
+                                if diagnostic_stream_chunks is not None:
+                                    diagnostic_stream_chunks.append(new_audio.copy())
+                                yield SAMPLE_RATE, new_audio
 
                 elif response.action == "next":
                     # `next` is the generator's explicit end-of-text signal.
@@ -944,6 +1057,12 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
                     # It only lets the causal DAC flush its own natural tail.
                     terminal_tail_appended = False
                     if terminal_silence_codes is not None and accumulated_codes is not None:
+                        # Preserve the exact generated speech codes for the
+                        # offline terminal-window sweep.  `accumulated_codes`
+                        # below receives right-context zeros, which must not
+                        # be mistaken for generated speech in diagnostics.
+                        if diagnostic_stream_chunks is not None:
+                            diagnostic_speech_codes = accumulated_codes.detach().clone()
                         tail_codes = terminal_silence_codes.to(
                             device=accumulated_codes.device,
                             dtype=accumulated_codes.dtype,
@@ -958,11 +1077,21 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
 
                     # Flush even when the prior speech batch was already sent:
                     # in that case the only new material is the codec tail.
-                    if chunks_since_decode > 0 or terminal_tail_appended:
-                        new_audio = _flush_codec(
-                            _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES
+                    if (
+                        chunks_since_decode > 0
+                        or terminal_tail_appended
+                        or deferred_batch_end_code is not None
+                    ):
+                        terminal_context_codes = (
+                            _s2_tail_right_context_codes
                             if terminal_tail_appended
                             else 0
+                        )
+                        new_audio = _flush_codec(
+                            terminal_context_codes,
+                            int(round(_S2_CODEC_TAIL_POST_CONTEXT_SEC * SAMPLE_RATE))
+                            if terminal_context_codes > 0
+                            else 0,
                         )
                         if new_audio is not None and len(new_audio) > 0:
                             if diagnostic_stream_chunks is not None:
@@ -970,7 +1099,13 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
                             yield SAMPLE_RATE, new_audio
 
             if diagnostic_stream_chunks is not None:
-                _save_s2_tail_diagnostic(accumulated_codes, diagnostic_stream_chunks, SAMPLE_RATE)
+                _save_s2_tail_diagnostic(
+                    diagnostic_speech_codes
+                    if diagnostic_speech_codes is not None
+                    else accumulated_codes,
+                    diagnostic_stream_chunks,
+                    SAMPLE_RATE,
+                )
 
     except Exception as e:
         print(f"❌ Fish-S2 生成错误: {e}")
@@ -1139,7 +1274,7 @@ def warmup_tts_inference():
 
 def warmup_tts_for_serve(ref_audio: str | None = None) -> None:
     """TTS 预热入口（在子进程中调用）"""
-    global REFERENCE_AUDIO_PATH, _tts_ready, _s2_model, _s2_codec, _s2_prompt_tokens, _s2_tail_silence_codes
+    global REFERENCE_AUDIO_PATH, _tts_ready, _s2_model, _s2_codec, _s2_prompt_tokens, _s2_tail_silence_codes, _s2_tail_right_context_codes
     global _s2_cached_system_prompt, _s2_cached_system_len
 
     if _tts_ready:
@@ -1151,6 +1286,7 @@ def warmup_tts_for_serve(ref_audio: str | None = None) -> None:
     _s2_codec = None
     _s2_prompt_tokens = None
     _s2_tail_silence_codes = None
+    _s2_tail_right_context_codes = 0
     _s2_cached_system_prompt = None
     _s2_cached_system_len = 0
 

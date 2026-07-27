@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse, FileResponse
 import uvicorn
 import base64
 from fastapi.responses import StreamingResponse
+from pathlib import Path
 import json
 from collections import deque
 import asyncio
@@ -38,13 +39,15 @@ cv2.setNumThreads(int(os.environ.get('VCF_OPENCV_THREADS', '1')))
 torch.set_num_threads(int(os.environ.get('VCF_TORCH_CPU_THREADS', '4')))
 torch.set_num_interop_threads(1)
 
+WAV2LIP_ROOT = Path(__file__).resolve().parent
+
 parser = argparse.ArgumentParser(description='Inference code to lip-sync videos in the wild using Wav2Lip models')
 
 # parser.add_argument('--checkpoint_path', type=str, 
 #                     help='Name of saved checkpoint to load weights from', required=True)
 
 parser.add_argument('--checkpoint_path', type=str, 
-                    help='Name of saved checkpoint to load weights from', required=False, default='/home/houkunchi/project/vcf/wav2lip384x384/checkpoints/checkpoint_step000760000.pth')
+                    help='Name of saved checkpoint to load weights from', required=False, default=str(WAV2LIP_ROOT / 'checkpoints' / 'checkpoint_step000760000.pth'))
 
 # parser.add_argument('--checkpoint_path', type=str, 
 #                     help='Name of saved checkpoint to load weights from', required=False, default='/home/zhouxishi/project/vcf/wav2lip384x384/color_checkpoints/checkpoint_step001810000.pth')
@@ -76,7 +79,7 @@ parser.add_argument('--face_det_batch_size', type=int,
                     help='Batch size for face detection default=4', default=8)
 parser.add_argument('--wav2lip_batch_size', type=int, help='Batch size for Wav2Lip model(s) default=12', default=12)
 
-parser.add_argument('--resize_factor', default=int(os.environ.get('VCF_RESIZE_FACTOR', '2')), type=int, 
+parser.add_argument('--resize_factor', default=float(os.environ.get('VCF_RESIZE_FACTOR', '2')), type=float,
             help='Reduce the resolution by this factor. Sometimes, best results are obtained at 480p or 720p default 1')
 
 parser.add_argument('--crop', nargs='+', type=int, default=[0, -1, 0, -1], 
@@ -144,19 +147,39 @@ inference_videos_say = []
 
 # 推理可选视频列表，会预处理列表中的所有视频，并在推理时随机选择一个
 
-# Pin to the current avatar clips instead of randomly scanning many videos.
-# Fixed reference sequences avoid idle/talking transitions across mismatched clips.
 _wav2lip_dir = os.path.dirname(os.path.abspath(__file__))
-inference_videos = [os.environ.get(
+
+
+def _resolve_reference_videos(directory, override_env):
+    """Resolve one explicit clip or the complete reference-video pool.
+
+    Pool mode deliberately scans only the folder itself: backups and temporary
+    render outputs in subfolders must never be selected for live inference.
+    """
+    override = os.environ.get(override_env)
+    # Live deployment normally uses the two reference folders.  Keep the
+    # single-file override available, but make it an explicit opt-out rather
+    # than silently starting with no clips when no environment is configured.
+    if os.environ.get('VCF_REFERENCE_VIDEO_POOL', '1') == '1':
+        videos = [
+            os.path.join(directory, name)
+            for name in sorted(os.listdir(directory))
+            if name.lower().endswith('.mp4')
+            and os.path.isfile(os.path.join(directory, name))
+        ] if os.path.isdir(directory) else []
+        print(f"Reference pool {directory}: {len(videos)} video(s)")
+        return videos
+    return [override] if override and os.path.exists(override) else []
+
+
+inference_videos = _resolve_reference_videos(
+    os.path.join(_wav2lip_dir, 'reference videos'),
     'VCF_SILENT_VIDEO_PATH',
-    os.path.join(_wav2lip_dir, 'reference videos', '4.mp4'),
-)]
-inference_videos_say = [os.environ.get(
+)
+inference_videos_say = _resolve_reference_videos(
+    os.path.join(_wav2lip_dir, 'reference videos talk'),
     'VCF_TALK_VIDEO_PATH',
-    os.path.join(_wav2lip_dir, 'reference videos talk', '4.mp4'),
-)]
-inference_videos = [p for p in inference_videos if os.path.exists(p)]
-inference_videos_say = [p for p in inference_videos_say if os.path.exists(p)]
+)
 
 
 
@@ -173,6 +196,11 @@ all_video_sequences = []  # 存储所有视频的完整序列（用于快速添�
 # 存储所有视频序列
 all_silent_sequences = []   # 静音序列
 all_talking_sequences = []  # 说话序列
+# Diagnostic-only labels.  The frame/FIFO path remains unchanged; these let
+# us correlate a recorded visible pause with the exact reference MP4 selected
+# by the live random pool.
+silent_sequence_names = []
+talking_sequence_names = []
 
 # Persist a normalized-face EMA across 200 ms silent requests. This stabilizes
 # only the mouth/moustache region while the original body/head frames keep moving.
@@ -222,7 +250,7 @@ def face_detect(images):
     pady1, pady2, padx1, padx2 = args.pads
     for rect, image in zip(predictions, images):
         if rect is None:
-            cv2.imwrite('/home/houkunchi/project/vcf/wav2lip384x384/temp/faulty_frame.jpg', image)  # 检查未检测到人脸的帧
+            cv2.imwrite(str(WAV2LIP_ROOT / 'temp' / 'faulty_frame.jpg'), image)  # 检查未检测到人脸的帧
             raise ValueError('Face not detected! Ensure the video contains a face in all the frames.')
 
         y1 = max(0, rect[1] - pady1)
@@ -282,7 +310,7 @@ def datagen(frames, mels, pre_face_det_results=pre_face_det_results):
         yield img_batch, mel_batch, frame_batch, coords_batch
 
 mel_step_size = 16
-device = "cuda:2"
+device = os.environ.get("WAV2LIP_DEVICE", "cuda:6" if torch.cuda.is_available() else "cpu")
 print(
     "Using {} for inference. CUDA_VISIBLE_DEVICES={}".format(
         device, os.environ.get("CUDA_VISIBLE_DEVICES", "<unset>")
@@ -311,7 +339,11 @@ def load_model(path):
     return model.eval()
 
 
-REFERENCE_FPS = 30.0
+# Wav2Lip maps the audio timeline to 25 displayed frames per second.  Reference
+# footage must be sampled on the same timeline, otherwise a 30fps clip plays
+# 20% slow while a 24fps clip plays fast when both are consumed one frame at a
+# time by the shared source FIFO.
+OUTPUT_FPS = 25.0
 
 
 def _probe_video_timing(video_path):
@@ -369,7 +401,13 @@ def init(face_path):
                 break
 
             if args.resize_factor > 1:
-                frame = cv2.resize(frame, (frame.shape[1]//args.resize_factor, frame.shape[0]//args.resize_factor))
+                target_width = max(1, int(round(frame.shape[1] / args.resize_factor)))
+                target_height = max(1, int(round(frame.shape[0] / args.resize_factor)))
+                frame = cv2.resize(
+                    frame,
+                    (target_width, target_height),
+                    interpolation=cv2.INTER_AREA,
+                )
 
             if args.rotate:
                 frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
@@ -386,14 +424,40 @@ def init(face_path):
         if source_frame_count == 0:
             raise ValueError(f'No video frames decoded from {args.face}')
 
-        # Match the working /vcf behavior: consume decoded frames in source order.
-        # Do not resample the reference video to a synthetic FPS here; Wav2Lip
-        # requests already decide how many frames to consume from audio duration.
-        fps = declared_fps or average_fps or args.fps
+        # Preserve each MP4's real PTS duration while making the reference-frame
+        # FIFO match Wav2Lip's fixed 25fps audio timeline.  This is essential in
+        # pool mode: source clips include 30fps material and 60fps-container
+        # clips whose actual PTS cadence is about 24fps.
+        if len(timestamps) != source_frame_count:
+            fallback_fps = average_fps or declared_fps or OUTPUT_FPS
+            timestamps = [index / fallback_fps for index in range(source_frame_count)]
+        if stream_duration <= 0:
+            fallback_fps = average_fps or declared_fps or OUTPUT_FPS
+            stream_duration = timestamps[-1] + 1.0 / fallback_fps
+
+        source_times = np.asarray(timestamps, dtype=np.float64)
+        target_count = max(1, int(round(stream_duration * OUTPUT_FPS)))
+        target_times = np.arange(target_count, dtype=np.float64) / OUTPUT_FPS
+        right = np.searchsorted(source_times, target_times, side='left')
+        previous = np.clip(right - 1, 0, source_frame_count - 1)
+        following = np.clip(right, 0, source_frame_count - 1)
+        choose_following = (
+            np.abs(source_times[following] - target_times) <
+            np.abs(target_times - source_times[previous])
+        )
+        source_indices = np.where(choose_following, following, previous)
+        full_frames = [full_frames[int(index)] for index in source_indices]
+
+        fps = OUTPUT_FPS
         reverse_frames = full_frames[::-1]  # ????
         # ????????????
         full_frames = full_frames + reverse_frames
-        print(f'Using source reference frames without resampling: {source_frame_count} forward frames, fps={fps}')
+        print(
+            f'Resampled reference timeline: {source_frame_count} source -> '
+            f'{target_count} forward at {fps:.1f}fps; '
+            f'declared={declared_fps:.3f}, actual={average_fps:.3f}, '
+            f'duration={stream_duration:.3f}s'
+        )
 
     print('start face detect')
     if args.box[0] == -1:
@@ -428,6 +492,7 @@ def add_video_sequence_to_queue(sentence_id=0):
             return
         idx = random.randint(0, len(all_silent_sequences) - 1)
         full_frames_seq, face_data_seq = all_silent_sequences[idx]
+        source_name = silent_sequence_names[idx]
     else:
         # 有声音时使用说话动作序列
         if not all_talking_sequences:
@@ -436,9 +501,11 @@ def add_video_sequence_to_queue(sentence_id=0):
                 return
             idx = random.randint(0, len(all_silent_sequences) - 1)
             full_frames_seq, face_data_seq = all_silent_sequences[idx]
+            source_name = silent_sequence_names[idx]
         else:
             idx = random.randint(0, len(all_talking_sequences) - 1)
             full_frames_seq, face_data_seq = all_talking_sequences[idx]
+            source_name = talking_sequence_names[idx]
         
     # 添加到队列
     # Copy only the sequence containers here.  Deep-copying a complete 960p
@@ -447,6 +514,11 @@ def add_video_sequence_to_queue(sentence_id=0):
     # so the cached reference footage remains immutable.
     video_frames_queue.append(list(full_frames_seq))
     face_data_queue.append(list(face_data_seq))
+    print(
+        f"[reference_selected] mode={'idle' if sentence_id == 0 else 'talk'} "
+        f"index={idx} file={source_name} frames={len(full_frames_seq)}",
+        flush=True,
+    )
 
 
 def get_frames_from_queue(num_frames, sentence_id):
@@ -832,7 +904,7 @@ def main_generator(model, audio_path, tts_id, sentence_id):
     tt_start = time.time()
     
     if not audio_path.endswith('.wav'):
-        temp_audio_path = '/home/houkunchi/project/vcf/wav2lip384x384/temp/temp.wav'
+        temp_audio_path = str(WAV2LIP_ROOT / 'temp' / 'temp.wav')
         command = f'ffmpeg -y -i {audio_path} -strict -2 {temp_audio_path}'
         subprocess.call(command, shell=True)
         audio_path = temp_audio_path
@@ -859,12 +931,12 @@ def main_generator(model, audio_path, tts_id, sentence_id):
         mel = np.pad(mel, ((0, 0), (0, pad_width)), mode='edge')
     
     audio_duration = len(wav) / 16000.0
-    target_fps = 25.0
+    target_fps = OUTPUT_FPS
     # 计算需要的视频帧数
     num_frames = int(round(audio_duration * target_fps))
     num_frames = max(num_frames, 1)  # 至少1帧
     print(f"音频时长: {audio_duration:.3f}s, 目标帧数: {num_frames}")
-    
+
     mel_chunks = []
     mel_idx_multiplier = 80.0 / target_fps  # 80是mel步长，和wav2lip的原始参数一致
     for i in range(num_frames):
@@ -986,6 +1058,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 @app.get("/generate_stream")
 async def generate_stream(audio_url: str, tts_id: int, sentence_id: int):
     global full_frames, pre_face_det_results
@@ -1050,6 +1123,7 @@ async def generate_stream(audio_url: str, tts_id: int, sentence_id: int):
 @app.on_event("startup")
 async def startup_event():
     global model, full_frames, fps, all_silent_sequences, all_talking_sequences
+    global silent_sequence_names, talking_sequence_names
     global video_queue_mode
     
     print("in wav2lip process")
@@ -1083,6 +1157,7 @@ async def startup_event():
         try:
             full_frames_seq, fps, face_data_seq = init(face_path=face_path)
             all_silent_sequences.append((full_frames_seq, face_data_seq))
+            silent_sequence_names.append(os.path.basename(face_path))
         except Exception as e:
             print(f"Error loading silent video {face_path}: {e}")
     
@@ -1091,6 +1166,7 @@ async def startup_event():
         try:
             full_frames_seq, fps, face_data_seq = init(face_path=face_path)
             all_talking_sequences.append((full_frames_seq, face_data_seq))
+            talking_sequence_names.append(os.path.basename(face_path))
         except Exception as e:
             print(f"Error loading talking video {face_path}: {e}")
 

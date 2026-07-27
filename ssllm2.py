@@ -13,7 +13,7 @@ from datetime import datetime
 
 # Ollama API 配置
 OLLAMA_API_BASE = os.getenv("OLLAMA_API_BASE", "http://localhost:11435/v1")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen:4b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen:7b")
 
 
 # 初始化系统消息

@@ -75,7 +75,12 @@ export function SettingsDialog({
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button variant="outline" size="sm" disabled={isConnected} className="gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={isConnected}
+          className="gap-2 border-[#c8ad70]/45 bg-[#163027]/90 text-[#f0dfaf] shadow-[0_8px_24px_rgba(0,0,0,0.22)] hover:border-[#efd48e]/75 hover:bg-[#214635] hover:text-[#fff5d4]"
+        >
           <SettingsIcon className="h-4 w-4" />
           设置
         </Button>

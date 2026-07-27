@@ -27,14 +27,14 @@ from scipy.fft import rfft, rfftfreq
 if 'TTS_ENGINE' not in os.environ:
     os.environ['TTS_ENGINE'] = 'fish-s2'  # 默认使用 Fish Speech S2 Pro
 if 'TTS_DEVICE' not in os.environ:
-    os.environ['TTS_DEVICE'] = 'cuda:1'
+    os.environ['TTS_DEVICE'] = 'cuda:4'
 if 'ASR_DEVICE' not in os.environ:
-    os.environ['ASR_DEVICE'] = 'cuda:1'
+    os.environ['ASR_DEVICE'] = 'cuda:5'
 
 # 先设置环境变量，再导入依赖模块
 from fastapi import FastAPI, WebSocket
 import uvicorn
-from torch.multiprocessing import Process, Queue, Value, set_start_method
+from torch.multiprocessing import Process, Queue, Value, Lock, set_start_method
 from scipy.io import wavfile
 import numpy as np
 import signal
@@ -67,9 +67,15 @@ timestamp_lock = threading.Lock()
 current_timestamp = 0
 audio_flag = Value('i', 1)
 audio_generation = Value('i', 0)
+# The parent ASR process and the child media process share this queue.  Speech
+# audio is deliberately delivered to the browser from here, not from a
+# Wav2Lip first-frame response.
+playback_audio_queue = None
 
 
 def drain_queue(q):
+    if q is None:
+        return
     while not q.empty():
         try:
             q.get_nowait()
@@ -333,6 +339,13 @@ os.makedirs(os.path.join(save_path, "response", "audios"), exist_ok=True)
 class LengthData(BaseModel):
     token: str
     length: int
+    # Decoded idle frames are reported separately from the total FIFO.  They
+    # are the browser-owned part of the idle lead budget.
+    # None means an older browser bundle that only reports total length.
+    idle_length: int | None = None
+    decode_slow_events: int = 0
+    display_gap_events: int = 0
+    speech_underrun_events: int = 0
 
 set_start_method("spawn", force=True)
 
@@ -379,12 +392,37 @@ async def ask_llm_by_stream(query, history_messages, max_message_turns, _tts_id,
         data = (remaining, _tts_id, response_audios_path, sentence_id, req_timestamp)
         text_queue.put(data)
 
+    # This must be a separate marker, rather than inferred from a quiet
+    # interval.  The TTS worker receives it after every paragraph belonging to
+    # this response, so it can preserve the existing speech FIFO order.
+    text_queue.put({
+        "kind": "turn_end",
+        "tts_id": _tts_id,
+        "timestamp": req_timestamp,
+    })
     print('大模型调用结束')
 
 @app.post("/length")
 async def update_length(data: LengthData):
     # 使用接收到的 JSON 数据
-    token_lengths[0] = data.length
+    # A report transfers already-sent idle JPEGs into the browser-owned part
+    # of the idle budget. Keep this atomic with the sender so an in-flight
+    # JPEG cannot disappear from the accounting during a report.
+    with idle_frame_lock:
+        token_lengths[0] = data.length
+        token_lengths[1] = (
+            max(0, data.length)
+            if data.idle_length is None
+            else max(0, min(data.length, data.idle_length))
+        )
+        idle_sent_unreported_frames.value = 0
+        token_lengths[2] += 1
+    if data.decode_slow_events or data.display_gap_events or data.speech_underrun_events:
+        print(
+            f"[playback-client] q={data.length} idle_q={token_lengths[1]} slow_decode={data.decode_slow_events} "
+            f"display_gaps={data.display_gap_events} speech_underruns={data.speech_underrun_events}",
+            flush=True,
+        )
     # print(f"Updated queue length for token {data.token}: {data.length}")
     return {"status": "success"}
 
@@ -403,6 +441,15 @@ async def asr_process(websocket: WebSocket, token: str):
     drain_queue(data_queue)
     drain_queue(result_queue)
     drain_queue(text_queue)
+    drain_queue(playback_audio_queue)
+    # Old-turn idle requests are drained with the media queues above.  Their
+    # reservation must be reset too, otherwise the next idle cycle believes
+    # that invisible old frames still occupy its budget.
+    with idle_frame_lock:
+        idle_reserved_frames.value = 0
+        idle_sent_unreported_frames.value = 0
+    token_lengths[0] = 0
+    token_lengths[1] = 0
     
     # 清空所有队列确保状态重置
     while not audio_queue.empty(): audio_queue.get()
@@ -482,6 +529,16 @@ async def asr_process(websocket: WebSocket, token: str):
             drain_queue(data_queue)
             drain_queue(result_queue)
             drain_queue(text_queue)
+            drain_queue(playback_audio_queue)
+            # A new utterance must start with the same idle accounting as a
+            # fresh socket.  Clearing only the queues leaves reservations from
+            # an in-flight four-frame idle request behind; the next turn then
+            # falsely believes static frames still occupy its lead budget.
+            with idle_frame_lock:
+                idle_reserved_frames.value = 0
+                idle_sent_unreported_frames.value = 0
+            token_lengths[0] = 0
+            token_lengths[1] = 0
             # ------------------------------------------------------------
 
             # 判断是否是停止指令
@@ -538,9 +595,60 @@ def delete_file(filename):
 
 
 
-def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_id, audio_flag, audio_generation, token_lengths, global_timestamp):
+def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, playback_audio_queue, tts_id, audio_flag, audio_generation, token_lengths, global_timestamp, idle_reserved_frames, idle_sent_unreported_frames, idle_frame_lock):
     current_pid = os.getpid()
     print(f"second_uvicorn进程ID: {current_pid}")
+    # This is the speaking-video working window, not an idle-frame limit.
+    # A 27-frame Wav2Lip speaking segment must never be stopped halfway by an
+    # 8-frame browser gate: the single inference worker would block on its
+    # output queue and every following segment would starve.
+    # The server, rather than the browser, owns the presentation cadence.  A
+    # Wav2Lip worker can render faster than real time; sending those JPEGs in a
+    # burst makes the browser accumulate seconds of obsolete video.  Keep the
+    # production cadence at the actual presentation frame rate.
+    frontend_video_high_water = max(
+        16, int(os.environ.get("VCF_FRONTEND_VIDEO_HIGH_WATER_FRAMES", "30"))
+    )
+    video_frame_interval_sec = min(0.10, max(
+        0.02, float(os.environ.get("VCF_VIDEO_PACE_FRAME_INTERVAL_SEC", "0.04"))
+    ))
+    video_prefill_frames = min(frontend_video_high_water, max(
+        1, int(os.environ.get("VCF_VIDEO_PREFILL_FRAMES", "8"))
+    ))
+    video_low_water_frames = min(video_prefill_frames, max(
+        0, int(os.environ.get("VCF_VIDEO_LOW_WATER_FRAMES", "4"))
+    ))
+    # A new browser needs a tiny display reserve before the normal cadence
+    # begins.  This is only for the initial connection; it must not turn into
+    # a recurring burst on later turns.
+    video_send_prime_frames = max(
+        0, int(os.environ.get("VCF_VIDEO_SEND_PRIME_FRAMES", "12"))
+    )
+    # Transport is a bounded confirmation window, not a per-JPEG timer.  The
+    # browser acknowledges the final frame actually painted to its canvas;
+    # this keeps only a small, real presentation lead across the network.
+    video_transport_window_frames = max(
+        4, int(os.environ.get("VCF_VIDEO_TRANSPORT_WINDOW_FRAMES", "12"))
+    )
+    video_transport_max_batch_frames = min(
+        video_transport_window_frames,
+        max(1, int(os.environ.get("VCF_VIDEO_TRANSPORT_MAX_BATCH_FRAMES", "3"))),
+    )
+    # A speaking request is admitted only when its entire output has a
+    # reserved place in result_queue.  This is admission control at a segment
+    # boundary, rather than accidental backpressure halfway through Wav2Lip.
+    speech_result_capacity = max(
+        48, int(os.environ.get("VCF_VIDEO_RESULT_QUEUE_FRAMES", "96"))
+    )
+    speech_segment_reserve_frames = max(
+        8, int(os.environ.get("VCF_VIDEO_SEGMENT_RESERVE_FRAMES", "40"))
+    )
+    speech_result_safety_frames = max(
+        2, int(os.environ.get("VCF_VIDEO_RESULT_SAFETY_FRAMES", "8"))
+    )
+    speech_data_prefetch = max(
+        0, int(os.environ.get("VCF_VIDEO_DATA_PREFETCH", "1"))
+    )
     
     # ═══════════════════════════════════════════════════════════════
     # 【重要】fork 后 CUDA 设备设置丢失，必须重新设置
@@ -620,8 +728,11 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
             else:
                 warmup_tts_for_serve()
         
-            if os.environ.get("SKIP_BACKEND_WARMUP", "0").lower() in {"1", "true", "yes", "on"}:
-                print("SKIP_BACKEND_WARMUP=1: skipping TTS thread warmup")
+            if os.environ.get("SKIP_TTS_COMPILE_WARMUP", "0").lower() in {"1", "true", "yes", "on"}:
+                # Keep torch.compile enabled for production inference.  This
+                # only skips the expensive multi-text graph sweep so the video
+                # WebSocket can become available after the model itself is ready.
+                print("SKIP_TTS_COMPILE_WARMUP=1: deferring multi-text graph warmup")
             else:
                 warmup_tts_inference()
         except Exception as e:
@@ -629,13 +740,89 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
             print("TTS将在首次请求时延迟加载...")
         print("=" * 60)
     
+    # A browser reconnect must never start a second Fish-S2 model load while
+    # the first one is still loading.  One model already occupies most of the
+    # GPU; concurrent loads cause OOM and also starve the video WebSocket.
+    tts_init_lock = threading.Lock()
+
     app = FastAPI()
     idle_video_path = os.environ.get(
         "IDLE_VIDEO_PATH",
         os.path.join(base_dir, "wav2lip384x384", "reference videos", "4.mp4"),
     )
     idle_video_frames = load_idle_video_frames(idle_video_path, target_fps=30)
-    
+
+    @app.websocket("/media_audio/{token}")
+    async def media_audio_process(websocket: WebSocket, token: str):
+        """Dedicated TTS-audio transport.
+
+        TTS WAV packets must never sit in front of JPEGs on the video socket.
+        This endpoint keeps a small PTS-based audio runway, while Wav2Lip video
+        owns its independent 25 FPS egress clock on /video.
+        """
+        await websocket.accept()
+        print('---------- media audio accept ----------')
+        media_generation = audio_generation.value
+        audio_lead_sec = min(
+            2.0, max(0.5, float(os.environ.get("VCF_AUDIO_TRANSPORT_LEAD_SEC", "1.2")))
+        )
+        pending_item = None
+        active_turn = None
+        active_turn_started_at = None
+
+        try:
+            while True:
+                if (not audio_flag.value or
+                        audio_generation.value != media_generation or
+                        websocket.client_state != WebSocketState.CONNECTED):
+                    break
+
+                if pending_item is None:
+                    try:
+                        pending_item = playback_audio_queue.get_nowait()
+                    except queue.Empty:
+                        await asyncio.sleep(0.002)
+                        continue
+
+                if (pending_item.get('generation') != media_generation or
+                        pending_item.get('tts_id', -1) < tts_id.value):
+                    pending_item = None
+                    continue
+
+                meta = pending_item['meta']
+                turn_id = meta.get('turn_id', pending_item.get('tts_id'))
+                sample_rate = max(1, int(meta.get('sample_rate', 16000)))
+                pts_samples = max(0, int(meta.get('audio_pts_samples', 0)))
+                duration_samples = max(1, int(meta.get('duration_samples', 0)))
+
+                # Each new answer has an independent audio PTS origin.  Send
+                # its initial runway at once; afterwards never transport audio
+                # more than audio_lead_sec ahead of real time.  This bounds
+                # memory and bandwidth without making TTS wait for video.
+                if turn_id != active_turn:
+                    active_turn = turn_id
+                    active_turn_started_at = time.monotonic()
+                elapsed_sec = time.monotonic() - active_turn_started_at
+                packet_end_sec = (pts_samples + duration_samples) / sample_rate
+                if pts_samples > 0 and packet_end_sec > elapsed_sec + audio_lead_sec:
+                    await asyncio.sleep(min(0.010, packet_end_sec - elapsed_sec - audio_lead_sec))
+                    continue
+
+                await websocket.send_bytes(
+                    pack_media_packet(0x21, meta, pending_item['payload'])
+                )
+                print(
+                    f"[media_audio_sent] segment={meta.get('segment_id')} "
+                    f"turn={turn_id} pts={pts_samples} "
+                    f"duration={duration_samples} samples lead={audio_lead_sec:.2f}s",
+                    flush=True,
+                )
+                pending_item = None
+        except (WebSocketDisconnect, ConnectionClosedError):
+            print('Media audio: Client disconnected')
+        except Exception as e:
+            print('Media audio:', e)
+
     @app.websocket("/video/{token}")
     async def video_process(websocket: WebSocket, token: str):
         await websocket.accept()
@@ -646,17 +833,38 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
         # user utterance boundaries own queue reset; clearing here drops the
         # front of an in-flight answer when the browser reconnects video.
         token_lengths[0] = 0
+        token_lengths[1] = 0
         stop_event = threading.Event()
         tts_streaming_event = threading.Event()
         th = threading.Thread(target=put_data_thread, args=(stop_event, video_generation, tts_streaming_event))
         th.start()
-        th2 = threading.Thread(target=tts_thread, args=(stop_event, video_generation, tts_streaming_event))
+        th2 = threading.Thread(
+            target=tts_thread,
+            args=(stop_event, video_generation, tts_streaming_event, tts_init_lock),
+        )
         th2.start()
 
+        # JPEG output is paced by this server's monotonic media clock.  The
+        # browser is deliberately not part of this flow-control loop: browser
+        # feedback can be delayed by image decode, rendering or a background
+        # tab, and used to freeze the avatar after the initial frame reserve.
+        # result_queue is the only bounded renderer reserve.
+        last_sent_video_seq = -1
+        prime_frames_remaining = min(
+            video_transport_window_frames, video_send_prime_frames
+        )
+        frame_interval_sec = 1.0 / 25.0
+        next_video_send_at = time.perf_counter()
+        print(
+            f"[video_transport_clock] fps=25 prime_frames={prime_frames_remaining} "
+            "renderer_reserve=bounded_result_queue",
+            flush=True,
+        )
+
         try:
-            # Send completed inference batches immediately. The browser is the
-            # single 30 FPS playback clock; pacing here too causes clock drift
-            # and periodic queue underruns.
+            # JPEGs have a dedicated WebSocket. TTS WAV packets are sent from
+            # /media_audio, so a long audio response can never occupy this
+            # video socket's send queue.
             while True:
                 # Close stale video sockets as soon as a newer audio session
                 # takes ownership. Do not explicitly close here: doing so while
@@ -666,6 +874,16 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         websocket.client_state != WebSocketState.CONNECTED):
                     print("Audio session changed/disconnected, stopping video stream")
                     break
+                # Send the first local runway immediately.  Every subsequent
+                # JPEG is released by an absolute 25 fps deadline, rather
+                # than a "sleep 40 ms after work" loop that accumulates jitter.
+                if prime_frames_remaining <= 0:
+                    now = time.perf_counter()
+                    remaining = next_video_send_at - now
+                    if remaining > 0:
+                        await asyncio.sleep(min(remaining, 0.004))
+                        continue
+
                 if result_queue.empty():
                     # Do not busy-spin inside the async websocket handler.
                     await asyncio.sleep(0.002)
@@ -681,7 +899,6 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         (isinstance(segment_id, str) and segment_id.startswith('idle:'))
                     )
                     img = data['img']
-                    wavs = None if is_idle_frame else data['wavs']
                     meta = {
                         'tts_id': data.get('tts_id'),
                         'turn_id': data.get('turn_id', data.get('tts_id')),
@@ -689,24 +906,51 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         'sentence_id': data.get('sentence_id'),
                         'chunk_index': data.get('chunk_index'),
                         'frame_index': data.get('frame_index'),
+                        # Preserve the direct-TTS sample clock on JPEG packets
+                        # too. The browser uses PTS=0 + frame 7 only to learn
+                        # its future-turn preroll; presentation remains on the
+                        # existing audio timeline.
+                        'audio_pts_samples': data.get('audio_pts_samples'),
+                        'video_pts_samples': data.get('video_pts_samples'),
+                        'sample_rate': data.get('sample_rate', 16000),
                         'is_first_frame': data.get('is_first_frame', False),
                         'is_idle': data.get('is_idle', False),
                     }
-                    flag = False
-                    if wavs is not None:
-                        flag = True
-                        audio_pcm = base64.b64decode(wavs)
-                        if (audio_generation.value != video_generation or
-                                websocket.client_state != WebSocketState.CONNECTED):
-                            break
-                        await websocket.send_bytes(
-                            pack_media_packet(0x11, meta, audio_pcm)
-                        )
+                    next_video_seq = last_sent_video_seq + 1
+                    meta['video_seq'] = next_video_seq
                     img_bytes = base64.b64decode(img)
                     if (audio_generation.value != video_generation or
                             websocket.client_state != WebSocketState.CONNECTED):
                         break
+
+                    was_priming = prime_frames_remaining > 0
+                    if was_priming:
+                        prime_frames_remaining -= 1
+                        if prime_frames_remaining == 0:
+                            # The initial local runway has been sent.  Start
+                            # the steady media clock from this exact point.
+                            next_video_send_at = time.perf_counter() + frame_interval_sec
+                    # Assign before send_bytes yields so an immediate browser
+                    # acknowledgement cannot be accidentally clamped to the
+                    # preceding sequence value.
+                    last_sent_video_seq = next_video_seq
                     await websocket.send_bytes(pack_media_packet(0x12, meta, img_bytes))
+                    if not was_priming:
+                        next_video_send_at += frame_interval_sec
+                        # A rare blocking socket send must not cause an
+                        # unbounded catch-up burst.  Resume from "now" after
+                        # a large outage; normal sub-frame jitter still keeps
+                        # the original absolute deadline.
+                        if next_video_send_at < time.perf_counter() - 0.20:
+                            next_video_send_at = time.perf_counter() + frame_interval_sec
+                    # Browser telemetry is deliberately not part of this
+                    # pipeline.  The server owns the media clock; a late
+                    # browser report must never stall Wav2Lip.
+                    if is_idle_frame:
+                        with idle_frame_lock:
+                            idle_reserved_frames.value = max(
+                                0, idle_reserved_frames.value - 1
+                            )
                     
                     end = time.time()
                     #if flag:
@@ -740,17 +984,61 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
     def put_data_thread(stop_event, video_generation, tts_streaming_event):
         # 创建静音音频
         sample_rate = 16000
-        duration_seconds = 0.5
+        # Idle frames must remain continuous with the next talking frames, but
+        # they must not build a seconds-long lead that has to be dropped at a
+        # speech boundary.  This is only the request granularity; the cached
+        # source video itself still keeps its complete ping-pong sequence.
+        # A small idle unit is essential here.  It lets a speech request wait
+        # behind at most 160 ms of in-flight silence, rather than behind a
+        # whole 320 ms batch, while the source-video frames remain contiguous.
+        duration_seconds = max(0.08, float(os.environ.get('VCF_IDLE_AUDIO_SEC', '0.16')))
         num_samples = int(sample_rate * duration_seconds)
         empty_audio = np.zeros((num_samples, 1), dtype=np.float32)
+
+        # One idle request creates duration_seconds * 25 frames.  Its producer
+        # clock must match consumption: a 4-frame / 160ms unit is scheduled
+        # every 160ms, independent of delayed browser queue reports.
+        idle_production_interval = max(
+            duration_seconds,
+            float(os.environ.get('VCF_IDLE_PRODUCTION_INTERVAL_SEC', str(duration_seconds))),
+        )
+        # 560 ms at 25 FPS is an accounting hard cap, not the normal display
+        # lead. It fits the 8-frame playout target, one next 4-frame unit and
+        # two report-race frames; normal playback remains around 4-8 frames.
+        # No already-generated static frame is deleted.
+        idle_total_lead_frames = max(
+            4, int(os.environ.get('VCF_IDLE_TOTAL_LEAD_FRAMES', '14'))
+        )
+        # Browser reports are only a hard-cap safeguard. Keep two frames of
+        # transport/report race margin inside the ten-frame static budget.
+        idle_telemetry_safety_frames = max(
+            0, int(os.environ.get('VCF_IDLE_TELEMETRY_SAFETY_FRAMES', '2'))
+        )
+        idle_expected_frames = max(1, int(round(duration_seconds * 25.0)))
+        idle_result_high_water = max(
+            1, int(os.environ.get('VCF_IDLE_RESULT_HIGH_WATER_FRAMES', '1'))
+        )
 
         empty_audio_path = os.path.join(base_dir, 'web_files', "empty_audio.wav")
         os.makedirs(os.path.dirname(empty_audio_path), exist_ok=True)
         wavfile.write(empty_audio_path, sample_rate, empty_audio)
 
-        last_silence_time = time.time()  # 初始化上次生成静音的时间
+        # Use a monotonic media clock. If the producer is blocked by the hard
+        # cap, resume with one unit only; never burst to catch up.
+        idle_next_due_time = time.monotonic()
+        print(
+            f"[idle_timing] clip={duration_seconds:.3f}s frames={idle_expected_frames} "
+            f"producer_interval={idle_production_interval:.3f}s "
+            f"lead_cap={idle_total_lead_frames} safety={idle_telemetry_safety_frames} "
+            f"result_high={idle_result_high_water}",
+            flush=True,
+        )
 
-        # final = 3
+        # A terminal marker is inserted into audio_queue by tts_thread only
+        # after every real segment of a response.  Holding it here preserves
+        # the shared Wav2Lip source-frame cursor: the transition idle task is
+        # queued behind the final talking task, never pre-rendered elsewhere.
+        pending_turn_end = None
         idle_frame_index = 0
         
         while not stop_event.is_set():
@@ -758,15 +1046,87 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
             if not audio_flag.value or audio_generation.value != video_generation:
                 print('put_data_thread killed by audio_flag')
                 break
+            # Once the terminal marker reaches the head of audio_queue, do
+            # not admit a later turn before this response's 4-frame silent
+            # transition.  data_queue may already be empty because Wav2Lip
+            # has dequeued the final talking task; appending now still keeps
+            # FIFO order behind that in-flight task.
+            if pending_turn_end is not None:
+                marker_tts_id = pending_turn_end.get("tts_id", -1)
+                marker_timestamp = pending_turn_end.get("timestamp", -1)
+                if (marker_tts_id < tts_id.value or
+                        marker_timestamp < global_timestamp.value):
+                    print(
+                        f"[turn_end_drop] stale turn={marker_tts_id} "
+                        f"current={tts_id.value}",
+                        flush=True,
+                    )
+                    pending_turn_end = None
+                elif data_queue.qsize() == 0:
+                    current_time = time.monotonic()
+                    segment_id = (
+                        f"idle-transition:{video_generation}:{marker_tts_id}:"
+                        f"{int(current_time * 1000)}"
+                    )
+                    data = {
+                        'tts_id': marker_tts_id,
+                        'turn_id': marker_tts_id,
+                        'segment_id': segment_id,
+                        'chunk_index': 0,
+                        'audio': empty_audio_path,
+                        'subtitle': '',
+                        'audio_origin': empty_audio,
+                        'timestamp': marker_timestamp,
+                        'sentence_id': 0,
+                        'is_idle': True,
+                        'is_turn_transition': True,
+                    }
+                    with idle_frame_lock:
+                        idle_reserved_frames.value += idle_expected_frames
+                    data_queue.put(data)
+                    # Normal idle production may resume after this one unit.
+                    # Start its next deadline after the transition interval so
+                    # it cannot submit a duplicate idle task in this cycle.
+                    idle_next_due_time = current_time + idle_production_interval
+                    tts_streaming_event.clear()
+                    print(
+                        f"[turn_end_idle_enqueued] turn={marker_tts_id} "
+                        f"segment={segment_id} frames={idle_expected_frames}",
+                        flush=True,
+                    )
+                    pending_turn_end = None
+                    continue
+                else:
+                    time.sleep(0.005)
+                    continue
+
             # 处理音频队列中的数据
             if not audio_queue.empty():
                 # Real speech must keep the video pipeline fed.  Frontend queue
                 # length is a coarse, delayed signal; using it to block real
                 # audio causes visible underruns when the browser briefly
                 # buffers and then drains.  Keep only local pipeline watermarks.
-                if data_queue.qsize() < 3 and result_queue.qsize() < 72:
+                # Reserve enough result slots for a complete normal Fish/TTS
+                # video segment (40 frames = 1.6 s) plus a safety margin
+                # before Wav2Lip is allowed to start it.  Wav2Lip is the sole
+                # producer, so once admitted this capacity cannot disappear.
+                if (data_queue.qsize() < speech_data_prefetch and
+                        result_queue.qsize() <= (
+                            speech_result_capacity - speech_segment_reserve_frames - speech_result_safety_frames
+                        )):
                 #if data_queue.qsize() == 0 and result_queue.qsize() < 25 and token_lengths[0] < 50:
                     item = audio_queue.get()
+                    if isinstance(item, dict) and item.get("kind") == "turn_end":
+                        # This marker follows all real segments of the current
+                        # reply in audio_queue.  Do not use a timeout: a
+                        # timeout creates a silence hole exactly at reply end.
+                        pending_turn_end = item
+                        print(
+                            f"[turn_end_seen] turn={item.get('tts_id')} "
+                            f"waiting_for_data_q={data_queue.qsize()}",
+                            flush=True,
+                        )
+                        continue
                     if isinstance(item, dict):
                         _tts_id = item.get("tts_id", 0)
                         audio = item.get("audio")
@@ -777,18 +1137,24 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         turn_id = item.get("turn_id", _tts_id)
                         segment_id = item.get("segment_id", f"{turn_id}:{sentence_id}")
                         chunk_index = item.get("chunk_index", sentence_id)
+                        audio_pts_samples = item.get("audio_pts_samples")
+                        duration_samples = item.get("duration_samples")
                     else:
                         _tts_id, audio, subtitle, raudio, sentence_id, item_timestamp = item
                         turn_id = _tts_id
                         segment_id = f"{turn_id}:{sentence_id}"
                         chunk_index = sentence_id
+                        audio_pts_samples = None
+                        duration_samples = None
                     if _tts_id < tts_id.value or item_timestamp < global_timestamp.value:
                         print(f'tts_id {_tts_id} expired')
                         print(f"丢弃过期音频 (时间戳 {item_timestamp} < {global_timestamp.value})")
                         continue
-                    dropped_idle = drop_idle_frames(result_queue)
-                    if dropped_idle:
-                        print(f'dropped {dropped_idle} queued idle frames before speech')
+                    # Do not discard already-produced idle frames here.  The
+                    # Wav2Lip reference queue consumes source frames in order;
+                    # skipping its visible idle output creates a head/body
+                    # jump at the silence-to-speech boundary.  Keep the lead
+                    # short instead (see filler_target below) and play it out.
                     data = {
                         'tts_id': _tts_id,
                         'turn_id': turn_id,
@@ -797,12 +1163,39 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         'audio': audio,
                         'subtitle': subtitle,
                         'audio_origin': raudio,
-                        'sentence_id': sentence_id
+                        'sentence_id': sentence_id,
+                        'audio_pts_samples': audio_pts_samples,
+                        'duration_samples': duration_samples,
                     }
                     data_queue.put(data)
-                    print(f'audio segment queued: tts_id={_tts_id}, sentence_id={sentence_id}, data_q={data_queue.qsize()}, {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
-                    last_silence_time = time.time()  # 更新静音计时器 
+                    print(
+                        f"[speech_admitted] segment={segment_id} reserve={speech_segment_reserve_frames} "
+                        f"result_q={result_queue.qsize()}/{speech_result_capacity} "
+                        f"data_q={data_queue.qsize()}",
+                        flush=True,
+                    )
+                    # Resume the idle producer promptly once this speech turn
+                    # is over; it remains disabled while TTS is streaming.
+                    idle_next_due_time = time.monotonic()
+                else:
+                    # Leave real audio queued until the next complete-segment
+                    # admission window opens. Do not create filler or spin a
+                    # CPU core while waiting for the sender to drain frames.
+                    time.sleep(0.005)
             else:
+                # The producer runs on its own 25 FPS media clock.  Browser
+                # reports are telemetry only: they must never decide whether
+                # the next static Wav2Lip unit is allowed to exist.  A stale
+                # report previously created multi-second clock gaps here.
+                with idle_frame_lock:
+                    idle_unsent_frames = idle_reserved_frames.value
+                idle_can_produce = (
+                    # A Wav2Lip unit that is still rendering/awaiting send
+                    # cannot overlap the next unit.  Once the unit has been
+                    # sent, its fixed 25-FPS server clock governs the next
+                    # submission; no client-side queue measurement is read.
+                    idle_unsent_frames == 0
+                )
                 # if final and text_queue.empty() and data_queue.qsize() == 0 and result_queue.qsize() < 25:
                 # print(f"长度: {token_lengths[0]}")
                 # 只有在没有音频、没有文本等待处理时才生成静音
@@ -811,13 +1204,12 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                 # into the same FIFO puts artificial silence between real TTS
                 # chunks and makes syllables sound stretched or cut off.
                 if (not tts_streaming_event.is_set() and
-                        data_queue.qsize() == 0 and result_queue.qsize() < 24 and
-                        token_lengths[0] < 18): 
-                    current_time = time.time()
-                    # 只有在没有文本等待处理且TTS队列也为空时才生成静音
-                    filler_target = 24
-                    if (current_time - last_silence_time >= 0.45 and
-                            result_queue.qsize() < filler_target):
+                        data_queue.qsize() == 0 and
+                        result_queue.qsize() < idle_result_high_water and
+                        idle_can_produce):
+                    current_time = time.monotonic()
+                    if (current_time >= idle_next_due_time and
+                            result_queue.qsize() < idle_result_high_water):
                         # ?????????? /home/houkunchi/project/vcf ???
                         # ????? Wav2Lip??????? is_idle/base_frame_index ???
                         _tts_id = tts_id.value
@@ -831,12 +1223,26 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                             'subtitle': '',
                             'audio_origin': empty_audio,
                             'timestamp': global_timestamp.value,
-                            'sentence_id': 1 if tts_streaming_event.is_set() else 0
+                            'sentence_id': 1 if tts_streaming_event.is_set() else 0,
+                            'is_idle': True,
                         }
-                        print(f'????data_queue: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
+                        print(
+                            f"[idle_request] segment={segment_id} clip={duration_seconds:.3f}s "
+                            f"frames={idle_expected_frames} clock_interval={idle_production_interval:.3f}s "
+                            f"clock_lag_ms={max(0.0, current_time - idle_next_due_time) * 1000:.1f} "
+                            f"server_pending={idle_unsent_frames} "
+                            f"server_target={idle_total_lead_frames} "
+                            f"result_q={result_queue.qsize()}",
+                            flush=True,
+                        )
+                        with idle_frame_lock:
+                            idle_reserved_frames.value += idle_expected_frames
                         data_queue.put(data)
 
-                        last_silence_time = current_time  # reset silence timer
+                        idle_next_due_time = max(
+                            idle_next_due_time + idle_production_interval,
+                            current_time + idle_production_interval,
+                        )
                         # final = max(final - 1, 0)
                 # 避免CPU忙等
                 time.sleep(0.01)
@@ -905,21 +1311,22 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
 
     #         time.sleep(0.01)
     
-    def tts_thread(stop_event, video_generation, tts_streaming_event):
+    def tts_thread(stop_event, video_generation, tts_streaming_event, init_lock):
         MIN_LIPSYNC_AUDIO = 0.15  # 最小时长阈值（秒）
         MIN_LIPSYNC_SAMPLES = int(16000 * MIN_LIPSYNC_AUDIO)
         
         print("TTS???????...")
         tts_start_time = time.time()
         try:
-            # Do not block the video server port on startup, but the TTS worker
-            # itself must be ready before consuming text_queue. Otherwise real
-            # replies fail with "TTS ???".
-            custom_voice_path = os.path.join(base_dir, "reference", "zhongli_reference.wav")
-            if os.path.exists(custom_voice_path):
-                warmup_tts_for_serve(custom_voice_path)
-            else:
-                warmup_tts_for_serve()
+            # This is process-global state in asr_tts2. Serialize it across
+            # video reconnects so an old socket cannot race a new socket into
+            # loading a second 20+ GB Fish model.
+            with init_lock:
+                custom_voice_path = os.path.join(base_dir, "reference", "zhongli_reference.wav")
+                if os.path.exists(custom_voice_path):
+                    warmup_tts_for_serve(custom_voice_path)
+                else:
+                    warmup_tts_for_serve()
             # Full compile warmup is not blocking this thread; otherwise
             # user text waits behind a long graph-building pass.
             warmup_time = time.time() - tts_start_time
@@ -927,15 +1334,42 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
         except Exception as e:
             print(f"{TTS_ENGINE.upper()} TTS?????: {e}")
 
-        last_stream_activity = 0.0
-        stream_idle_grace = 2.5
+        timeline_turn_id = None
+        timeline_next_samples = 0
 
         while not stop_event.is_set():
             if not audio_flag.value or audio_generation.value != video_generation:
                 print('tts_thread killed by audio_flag')
                 break
             if not text_queue.empty():
-                sentence, _tts_id, response_audios_path, sentence_id, current_timestamp = text_queue.get()
+                text_item = text_queue.get()
+                if isinstance(text_item, dict) and text_item.get("kind") == "turn_end":
+                    marker_tts_id = text_item.get("tts_id", -1)
+                    marker_timestamp = text_item.get("timestamp", -1)
+                    # Only pass through the terminal marker for media actually
+                    # generated by this still-current response.  It is queued
+                    # in audio_queue so it cannot overtake a real speech item.
+                    if (marker_tts_id == tts_id.value and
+                            timeline_turn_id == marker_tts_id and
+                            timeline_next_samples > 0):
+                        audio_queue.put({
+                            "kind": "turn_end",
+                            "tts_id": marker_tts_id,
+                            "turn_id": marker_tts_id,
+                            "timestamp": marker_timestamp,
+                        })
+                        print(
+                            f"[turn_end_tts_enqueued] turn={marker_tts_id} "
+                            f"samples={timeline_next_samples}",
+                            flush=True,
+                        )
+                    elif marker_tts_id == tts_id.value:
+                        # An empty/failed response has no talking tail to
+                        # transition from, so let ordinary idle continue.
+                        tts_streaming_event.clear()
+                    continue
+
+                sentence, _tts_id, response_audios_path, sentence_id, current_timestamp = text_item
                 # Keep idle filler alive while the first TTS packet is being
                 # prepared.  This event now means real speech audio has been
                 # queued recently, not merely that a TTS job exists.
@@ -947,7 +1381,14 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                 tts_interrupted = False
 
                 def _enqueue_segment(audio_path, audio_data, chunk_idx):
+                    nonlocal timeline_turn_id, timeline_next_samples
                     segment_id = f"{_tts_id}:{current_timestamp}:{sentence_id}:{chunk_idx}"
+                    if timeline_turn_id != _tts_id:
+                        timeline_turn_id = _tts_id
+                        timeline_next_samples = 0
+                    segment_start_samples = timeline_next_samples
+                    segment_samples = int(len(audio_data))
+                    timeline_next_samples += segment_samples
                     audio_queue.put({
                         "tts_id": _tts_id,
                         "turn_id": _tts_id,
@@ -958,6 +1399,28 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         "subtitle": sentence,
                         "audio_origin": audio_data,
                         "timestamp": current_timestamp,
+                        "audio_pts_samples": segment_start_samples,
+                        "duration_samples": segment_samples,
+                    })
+                    # Decouple browser audio from video inference.  The WAV is
+                    # the exact post-processed production audio written above;
+                    # its PTS advances only by playable sample duration.
+                    with open(audio_path, 'rb') as audio_file:
+                        playback_payload = audio_file.read()
+                    playback_audio_queue.put({
+                        "tts_id": _tts_id,
+                        "generation": video_generation,
+                        "meta": {
+                            "tts_id": _tts_id,
+                            "turn_id": _tts_id,
+                            "segment_id": segment_id,
+                            "sentence_id": sentence_id,
+                            "chunk_index": chunk_idx,
+                            "audio_pts_samples": segment_start_samples,
+                            "duration_samples": segment_samples,
+                            "sample_rate": 16000,
+                        },
+                        "payload": playback_payload,
                     })
                 
                 try:
@@ -1038,7 +1501,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                             print(f"[tts-debug] failed to write chunk: {debug_exc}")
 
                     def _flush_pending_segment(force_last=False):
-                        nonlocal chunk_index, pending_audio_parts, pending_audio_samples, last_stream_activity
+                        nonlocal chunk_index, pending_audio_parts, pending_audio_samples
                         if not pending_audio_parts:
                             return
                         merged_audio = np.concatenate(pending_audio_parts).astype(np.float32, copy=False)
@@ -1050,9 +1513,12 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         os.makedirs(os.path.dirname(chunk_audio_path), exist_ok=True)
                         wavfile.write(chunk_audio_path, 16000, merged_audio)
                         _append_continuous_record(merged_audio)
-                        _enqueue_segment(chunk_audio_path, merged_audio, chunk_index)
+                        # Stop creating new idle Wav2Lip work before the real
+                        # segment enters the shared FIFO.  The existing idle
+                        # tail is intentionally retained and played out by the
+                        # browser; only *new* idle requests are suppressed.
                         tts_streaming_event.set()
-                        last_stream_activity = time.monotonic()
+                        _enqueue_segment(chunk_audio_path, merged_audio, chunk_index)
                         print(
                             f'[tts->video] segment={sentence_id}_{chunk_index} '
                             f'duration={len(merged_audio)/16000:.3f}s'
@@ -1090,30 +1556,26 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         _append_pending_audio(safe_audio)
 
                     def _finish_sentence_audio(debug_chunk_idx, retry_stage=False):
-                        """Emit the retained tail; Fish codec provides terminal decay when enabled."""
+                        """Fade and emit the retained sentence tail as one segment."""
                         nonlocal sentence_tail_reserve
                         if len(sentence_tail_reserve) == 0:
                             _flush_pending_segment(force_last=True)
                             return
                         tail_audio = sentence_tail_reserve.astype(np.float32, copy=True)
-                        if not codec_tail_silence_enabled:
-                            # Compatibility fallback for a deployment where the
-                            # TTS worker has codec-tail smoothing disabled.
-                            fade_out_len = min(
-                                sentence_tail_reserve_samples,
-                                len(tail_audio),
-                                max(1, int(sentence_audio_samples * 2 / 3)),
-                            )
-                            if fade_out_len > 0:
-                                fade_out_env = np.linspace(1.0, 0.0, fade_out_len, dtype=np.float32)
-                                tail_audio[-fade_out_len:] *= fade_out_env
-                                tail_audio[-min(8, len(tail_audio)):] = 0.0
-                        stage = (
-                            "retry_codec_tail_post" if retry_stage and codec_tail_silence_enabled
-                            else "codec_tail_post" if codec_tail_silence_enabled
-                            else "retry_tail_post" if retry_stage
-                            else "tail_post"
+                        # Restore the verified pre-codec-tail behaviour: fade
+                        # the final 300 ms, or at most the latter two thirds of
+                        # a short sentence.  The tail is emitted only once,
+                        # never as a small follow-up packet.
+                        fade_out_len = min(
+                            sentence_tail_reserve_samples,
+                            len(tail_audio),
+                            max(1, int(sentence_audio_samples * 2 / 3)),
                         )
+                        if fade_out_len > 0:
+                            fade_out_env = np.linspace(1.0, 0.0, fade_out_len, dtype=np.float32)
+                            tail_audio[-fade_out_len:] *= fade_out_env
+                            tail_audio[-min(8, len(tail_audio)):] = 0.0
+                        stage = "retry_tail_post" if retry_stage else "tail_post"
                         _write_tts_debug_chunk(stage, debug_chunk_idx, tail_audio, 16000)
                         _append_pending_audio(tail_audio, allow_flush=False)
                         sentence_tail_reserve = np.empty(0, dtype=np.float32)
@@ -1209,10 +1671,9 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                 print(f'---------------------{TTS_ENGINE.upper()}耗时: {tts_time:.1f}s | {chunk_index-1} chunks')
                 print(f'---------------------文本: {sentence}')
             else:
-                if (tts_streaming_event.is_set() and
-                        time.monotonic() - last_stream_activity >= stream_idle_grace):
-                    tts_streaming_event.clear()
-                # 避免CPU忙等
+                # End-of-turn is explicit (the marker above).  Keeping the
+                # event set avoids the former 2.5-second timeout hole between
+                # final speech and the first silent Wav2Lip task.
                 time.sleep(0.01)
 
         tts_streaming_event.clear()
@@ -1388,9 +1849,12 @@ signal.signal(signal.SIGINT, signal_handler)
 if __name__ == "__main__":
     # Bounded queues provide backpressure when inference or a browser stalls;
     # otherwise JPEG frames and audio chunks can grow without limit.
-    audio_queue = Queue(maxsize=64)
-    data_queue = Queue(maxsize=4)
-    result_queue = Queue(maxsize=96)
+    # Video ingress must not block direct TTS audio delivery. It is paced later
+    # by the bounded Wav2Lip data/result working set.
+    audio_queue = Queue()
+    playback_audio_queue = Queue()
+    data_queue = Queue(maxsize=max(1, int(os.environ.get("VCF_VIDEO_DATA_QUEUE_SEGMENTS", "4"))))
+    result_queue = Queue(maxsize=max(48, int(os.environ.get("VCF_VIDEO_RESULT_QUEUE_FRAMES", "96"))))
     text_queue = Queue()  # 文本队列不设上限，避免 TTS 短时落后时静默丢字
     
     tts_id = Value("i", 0)
@@ -1406,6 +1870,12 @@ if __name__ == "__main__":
     MAX_TOKENS = 100
     token_lengths = Array('i', MAX_TOKENS)  # 共享数组
     token_lengths[0] = 0
+    token_lengths[1] = 0
+    # Server-side idle frames not yet sent to the browser. Combined with
+    # token_lengths[1] this bounds the complete static-video lead.
+    idle_reserved_frames = Value('i', 0)
+    idle_sent_unreported_frames = Value('i', 0)
+    idle_frame_lock = Lock()
 
     try:
         process = Process(
@@ -1426,11 +1896,15 @@ if __name__ == "__main__":
                 data_queue, 
                 result_queue,
                 text_queue, 
+                playback_audio_queue,
                 tts_id,
                 audio_flag,
                 audio_generation,
                 token_lengths,
-                global_timestamp
+                global_timestamp,
+                idle_reserved_frames,
+                idle_sent_unreported_frames,
+                idle_frame_lock
             )
         )
         process_uvi2.start()

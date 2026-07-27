@@ -1,10 +1,9 @@
 "use client"
 
 import { useState, useRef, useEffect } from "react"
-import { SettingsDialog, type ModelConfig } from "@/components/settings-dialog"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import { AlertCircle, BarChart, Loader2, Mic, MicOff, Volume2, VolumeX } from "lucide-react"
+import { AlertCircle, BarChart, Circle, Loader2, Mic, MicOff, Radio, Volume2, VolumeX } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { useToast } from "@/components/ui/use-toast"
 import { AudioVisualizer } from "@/components/audio-visualizer"
@@ -172,10 +171,31 @@ declare global {
 // introduced, so their duration and A/V timing stay unchanged.
 const AUDIO_OUTPUT_GAIN = 0.82
 
+// The first speech segment uses a small adaptive A/V preroll.  Eight frames
+// at the 25 FPS Wav2Lip clock are 320 ms, so the lower bound keeps the initial
+// Speech must not begin until a small, contiguous Wav2Lip runway has decoded.
+// This is separate from the larger steady-state video lead maintained after
+// audio starts.
+const SPEECH_START_BUFFER_FRAMES = 5
+const SPEECH_VIDEO_LEAD_FRAMES = 8
+const ADAPTIVE_PREROLL_DEFAULT_SEC = 0.40
+const ADAPTIVE_PREROLL_MIN_SEC = 0.40
+const ADAPTIVE_PREROLL_MAX_SEC = 0.55
+const ADAPTIVE_PREROLL_SAFETY_SEC = 0.06
+const ADAPTIVE_PREROLL_SAMPLE_WINDOW = 20
+// Audio starts only after speech video is actually decoded.  This is merely a
+// WebAudio scheduling margin; any remaining idle frames are added separately
+// from the real local FIFO at the handoff boundary.
+const AUDIO_START_SAFETY_SEC = 0.05
+
 // 定义帧和音频的接口
 interface FrameData {
   blob: Blob
   url: string
+  imageSource?: ImageBitmap | HTMLImageElement
+  receivedAtMs?: number
+  decodedAtMs?: number
+  decodeMs?: number
   hasAudio: boolean
   audioData?: Uint8Array
   audioPacket?: PendingAudioPacket
@@ -183,7 +203,11 @@ interface FrameData {
   isSilent?: boolean
   audioId?: string // 用于标识帧属于哪个音频组
   segmentId?: string
+  turnKey?: string
+  audioPtsSamples?: number
   frameIndex?: number
+  isIdle?: boolean
+  videoSeq?: number
 }
 
 interface MediaMeta {
@@ -194,6 +218,11 @@ interface MediaMeta {
   chunk_index?: number
   frame_index?: number
   is_first_frame?: boolean
+  is_idle?: boolean
+  audio_pts_samples?: number
+  duration_samples?: number
+  sample_rate?: number
+  video_seq?: number
 }
 
 interface PendingAudioPacket {
@@ -208,7 +237,10 @@ export default function Home() {
   const [isConnected, setIsConnected] = useState(false)
   const [isConnecting, setIsConnecting] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [serverUrl, setServerUrl] = useState("ws://localhost:14001")
+  // Local Codex automatic forwarding for 14001/14002 can retain a dead
+  // listener after a remote reconnect.  The UI uses two dedicated local
+  // tunnels instead; page delivery remains on localhost:3000.
+  const [serverUrl, setServerUrl] = useState("ws://localhost:3001")
   const [token, setToken] = useState("user-token")
   const [isRecording, setIsRecording] = useState(false)
   const [isMuted, setIsMuted] = useState(false)
@@ -217,32 +249,13 @@ export default function Home() {
   const [showVisualizer, setShowVisualizer] = useState(false)
   const [audioData, setAudioData] = useState<Float32Array | null>(null)
   const [frameInterval, setFrameInterval] = useState<number | null>(null)
-  const [modelConfig, setModelConfig] = useState<ModelConfig>({
-    avatar_id: "sushi_musetalk",
-    face: "/home/houkunchi/project/new_vcf/wav2lip384x384/reference videos/4.mp4",
-    audio: "",
-    outfile: "results/result_voice.mp4",
-    static: false,
-    fps: 25,
-    pads: [0, 15, 0, 0],
-    face_det_batch_size: 4,
-    musetalk_batch_size: 8,
-    resize_factor: 1,
-    crop: [0, -1, 0, -1],
-    box: [-1, -1, -1, -1],
-    rotate: false,
-    nosmooth: false,
-    musetalk_host: "10.82.1.240",
-    musetalk_port: "6597",
-  })
-
   const { toast } = useToast()
 
   // Refs
-  const imageRef = useRef<HTMLImageElement>(null)
-  const currentImageUrl = useRef<string | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement>(null)
   const audioSocketRef = useRef<WebSocket | null>(null)
   const videoSocketRef = useRef<WebSocket | null>(null)
+  const mediaAudioSocketRef = useRef<WebSocket | null>(null)
   // WebSocket dispatch does not await async onmessage handlers. Serialize all
   // audio/image packets so an image can never overtake the preceding audio
   // decode and trigger a second, out-of-order decode during playback.
@@ -259,11 +272,65 @@ export default function Home() {
   const maxRecordTimeout = useRef<NodeJS.Timeout | null>(null)
   const animationFrameRef = useRef<number | null>(null)
   const framesQueue = useRef<FrameData[]>([])
+  // JPEG decode is asynchronous and can complete out of order. Keep it out
+  // of the WebSocket/audio chain, then release only consecutive ready frames
+  // into the presentation queue.
+  const decodedFramesPending = useRef<Map<number, FrameData>>(new Map())
+  // A JPEG that never resolves must not hold every newer decoded frame behind
+  // it. This is separate from decodedFramesPending: entries here are still
+  // decoding and therefore have no imageSource yet.
+  const decodingFramesPending = useRef<Map<number, {
+    frame: FrameData
+    timer: ReturnType<typeof setTimeout> | null
+  }>>(new Map())
+  const skippedDecodeSequences = useRef<Set<number>>(new Set())
+  const incomingFrameSequence = useRef<number>(0)
+  const nextReadyFrameSequence = useRef<number>(0)
+  const frameDecodeGeneration = useRef<number>(0)
+  const lastPresentedAtMs = useRef<number>(0)
+  // Transport acknowledgement is based only on frames that have actually
+  // reached the canvas, never on received/decoded queue length.
+  const latestPresentedVideoSeq = useRef<number>(-1)
+  const lastSentPresentationAckSeq = useRef<number>(-1)
+  const lastPresentationAckAtMs = useRef<number>(0)
+  const presentationAckTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const speechLowWaterActive = useRef<boolean>(false)
+  const playbackTelemetry = useRef({ slowDecodes: 0, displayGaps: 0, speechUnderruns: 0 })
   // Keep the payload, decoded buffer and ID in one object so a later audio
   // packet can never be paired with the preceding packet's decoded buffer.
   const pendingAudio = useRef<PendingAudioPacket | null>(null)
   const pendingAudioBySegment = useRef<Map<string, PendingAudioPacket>>(new Map())
+  // New media protocol: audio arrives directly from TTS (0x21), whereas
+  // video can arrive later from Wav2Lip.  These maps keep a PTS timeline
+  // rather than pairing audio with a video first-frame packet.
+  const directAudioBySegment = useRef<Map<string, PendingAudioPacket>>(new Map())
+  const scheduledDirectAudio = useRef<Set<string>>(new Set())
+  const turnPlaybackOrigin = useRef<Map<string, number>>(new Map())
+  // Client-side samples used to learn how much time the next turn needs for
+  // its first eight decoded video frames.  They are deliberately local: no
+  // backend or TTS scheduling is changed by this adaptation.
+  const adaptiveTurnPrerollSec = useRef<number>(ADAPTIVE_PREROLL_DEFAULT_SEC)
+  const turnAudioArrivedAtMs = useRef<Map<string, number>>(new Map())
+  const turnVideoReadyAtMs = useRef<Map<string, number>>(new Map())
+  const turnVideoGateReady = useRef<Set<string>>(new Set())
+  const turnSpeechStartDelaySec = useRef<Map<string, number>>(new Map())
+  const turnVideoReadySamplesSec = useRef<number[]>([])
+  // DecodeAudioData resolves asynchronously and may finish out of order.
+  // Keep the next required PTS per turn so decode completion can never alter
+  // the media order established by the backend.
+  const directTurnNextPtsSamples = useRef<Map<string, number>>(new Map())
+  // A PCM WAV round-trip can differ by a handful of samples between the
+  // server-side numpy length and browser decode length.  Record a genuine
+  // discontinuity once instead of silently retrying the same rejected packet
+  // every animation frame.
+  const directTurnBlockedPts = useRef<Map<string, string>>(new Map())
+  const directTurnGateWaitReported = useRef<Set<string>>(new Set())
+  const directTurnHorizonWaitReported = useRef<Set<string>>(new Set())
   const playedAudioIds = useRef<Set<string>>(new Set())
+  // Each speech segment receives one AudioContext start time.  Its video
+  // frames are presented against that exact clock instead of an independent
+  // wall-clock rAF cadence.
+  const segmentPlaybackStart = useRef<Map<string, number>>(new Map())
   const processingFrame = useRef<boolean>(false)
   const playbackPrimed = useRef<boolean>(false)
   const lastFrameTime = useRef<number>(0)
@@ -316,6 +383,15 @@ export default function Home() {
 
   // 在状态变量部分添加发送队列长度的定时器
   const queueLengthSender = useRef<NodeJS.Timeout | null>(null)
+  const queueLengthRequestInFlight = useRef<boolean>(false)
+  const lastQueueLengthReportAtMs = useRef<number>(0)
+  const idleLowWaterReported = useRef<boolean>(false)
+  // Four static frames cover 160ms.  Ask the backend for the next unit when
+  // five decoded frames remain, leaving enough runway for a ~100ms render.
+  const IDLE_REFILL_TRIGGER_FRAMES = 5
+  // Static production is server-clocked.  The browser only waits for this
+  // initial local runway; it does not request or throttle future idle work.
+  const IDLE_START_BUFFER_FRAMES = 12
 
   // 生成唯一的音频ID
   const generateAudioId = (): string => {
@@ -333,7 +409,7 @@ export default function Home() {
 
   const parseMediaPacket = (data: Uint8Array): { type: number; meta?: MediaMeta; payload: Uint8Array } => {
     const type = data[0]
-    if ((type === 0x11 || type === 0x12) && data.length >= 5) {
+    if ((type === 0x11 || type === 0x12 || type === 0x21) && data.length >= 5) {
       const view = new DataView(data.buffer, data.byteOffset + 1, 4)
       const headerLen = view.getUint32(0, false)
       const payloadStart = 5 + headerLen
@@ -350,9 +426,17 @@ export default function Home() {
   }
 
   // 发送队列长度到后端
-  const sendQueueLength = async () => {
+  const getIdleQueueLength = () => framesQueue.current.reduce(
+    (count, frame) => count + (frame.isIdle ? 1 : 0),
+    0,
+  )
+
+  const sendQueueLength = async (urgent = false) => {
     try {
-      if (!isConnected) return;
+      if (!isConnected || queueLengthRequestInFlight.current) return false
+      const now = performance.now()
+      if (!urgent && now - lastQueueLengthReportAtMs.current < 100) return false
+      queueLengthRequestInFlight.current = true
 
       // 构造 HTTP URL - 将 WebSocket 地址转换为 HTTP 地址
       const httpBaseUrl = serverUrl.replace("ws://", "http://");
@@ -360,7 +444,11 @@ export default function Home() {
       // 准备要发送的数据
       const payload = {
         token: token,
-        length: framesQueue.current.length
+        length: framesQueue.current.length,
+        idle_length: getIdleQueueLength(),
+        decode_slow_events: playbackTelemetry.current.slowDecodes,
+        display_gap_events: playbackTelemetry.current.displayGaps,
+        speech_underrun_events: playbackTelemetry.current.speechUnderruns,
       };
 
       const response = await fetch(`${httpBaseUrl}/length`, {
@@ -374,6 +462,11 @@ export default function Home() {
       if (!response.ok) {
         throw new Error(`API returned ${response.status}: ${response.statusText}`);
       }
+
+      playbackTelemetry.current.slowDecodes = 0
+      playbackTelemetry.current.displayGaps = 0
+      playbackTelemetry.current.speechUnderruns = 0
+      lastQueueLengthReportAtMs.current = performance.now()
 
       if (isTestMode) {
         console.log(`报告队列长度成功: ${payload.length} (token: ${payload.token})`);
@@ -391,8 +484,22 @@ export default function Home() {
         });
       }
       return false;
+    } finally {
+      queueLengthRequestInFlight.current = false
     }
   };
+
+  const reportIdleLowWater = () => {
+    const idleLength = getIdleQueueLength()
+    if (idleLength > IDLE_REFILL_TRIGGER_FRAMES) {
+      idleLowWaterReported.current = false
+      return
+    }
+    if (!idleLowWaterReported.current) {
+      idleLowWaterReported.current = true
+      void sendQueueLength(true)
+    }
+  }
   
   // 切换测试模式
   const toggleTestMode = () => {
@@ -629,7 +736,11 @@ export default function Home() {
   }
 
   // 使用预解码的 AudioBuffer 直接播放（无异步延迟）
-  const playFromDecodedBuffer = (audioBuffer: AudioBuffer, audioId?: string): boolean => {
+  const playFromDecodedBuffer = (
+    audioBuffer: AudioBuffer,
+    audioId?: string,
+    requestedStart?: number,
+  ): number | null => {
     try {
       const output = ensureAudioOutputGraph()
 
@@ -654,8 +765,10 @@ export default function Home() {
       // on the AudioContext timeline; video frames follow when they arrive.
       const now = output.context.currentTime
       const underrun = scheduledEndTime.current > 0 ? now - scheduledEndTime.current : 0
-      const startLead = scheduledEndTime.current > now ? 0 : 0.03
-      const startTime = Math.max(now + startLead, scheduledEndTime.current)
+      // Give rAF one scheduling interval to present the matching first image
+      // before the audio timeline reaches its zero point.
+      const startLead = scheduledEndTime.current > now ? 0 : 0.04
+      const startTime = Math.max(now + startLead, scheduledEndTime.current, requestedStart ?? 0)
       scheduledEndTime.current = startTime + audioBuffer.duration
       source.start(startTime)
       setIsAudioPlaying(true)
@@ -678,10 +791,291 @@ export default function Home() {
         setAudioData(channelData)
       }
 
-      return true
+      return startTime
     } catch (error) {
       console.error("预解码音频播放失败:", error)
-      return false
+      return null
+    }
+  }
+
+  // Keep a modest audio runway.  TTS may be ahead of video, but scheduling a
+  // whole paragraph into AudioContext would make interruption and recovery
+  // impossible.  This is a time-based jitter buffer, not a frame-count queue.
+  const AUDIO_SCHEDULE_AHEAD_SEC = 0.80
+  // 8 samples at 16 kHz is 0.5 ms: inaudible, but enough to avoid a permanent
+  // strict-equality stall caused by WAV decoder/sample-accounting rounding.
+  const AUDIO_PTS_CONTINUITY_TOLERANCE_SAMPLES = 8
+  const turnKeyFromMeta = (meta?: MediaMeta): string | undefined => {
+    return meta?.turn_id === undefined ? undefined : String(meta.turn_id)
+  }
+
+  // Diagnostics only. Browser console history may be lost when its tab is
+  // handed back to the user, so persist the few playback-failure signals in
+  // the colocated Next.js server log as well. This never controls media flow.
+  const reportPlayback = (event: string, details: Record<string, unknown> = {}) => {
+    void fetch("/api/playback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event, at_ms: Math.round(performance.now()), ...details }),
+      keepalive: true,
+    }).catch(() => undefined)
+  }
+
+  const flushPresentationAck = () => {
+    presentationAckTimer.current = null
+    const videoSeq = latestPresentedVideoSeq.current
+    const socket = videoSocketRef.current
+    if (
+      videoSeq <= lastSentPresentationAckSeq.current ||
+      socket?.readyState !== WebSocket.OPEN
+    ) return
+    socket.send(JSON.stringify({ type: "frame_presented", video_seq: videoSeq }))
+    lastSentPresentationAckSeq.current = videoSeq
+    lastPresentationAckAtMs.current = performance.now()
+  }
+
+  const acknowledgePresentedFrame = (videoSeq?: number) => {
+    if (videoSeq === undefined || videoSeq <= latestPresentedVideoSeq.current) return
+    latestPresentedVideoSeq.current = videoSeq
+    const remainingMs = Math.max(
+      0,
+      100 - (performance.now() - lastPresentationAckAtMs.current),
+    )
+    if (remainingMs === 0) {
+      flushPresentationAck()
+    } else if (presentationAckTimer.current === null) {
+      presentationAckTimer.current = setTimeout(flushPresentationAck, remainingMs)
+    }
+  }
+
+  const keepTimingMapBounded = (map: Map<string, number>) => {
+    while (map.size > 64) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) break
+      map.delete(oldest)
+    }
+  }
+
+  const updateAdaptivePrerollSample = (turnKey: string) => {
+    const audioArrivedAt = turnAudioArrivedAtMs.current.get(turnKey)
+    const videoReadyAt = turnVideoReadyAtMs.current.get(turnKey)
+    if (audioArrivedAt === undefined || videoReadyAt === undefined) return
+
+    // Ignore reconnect/clock anomalies rather than allowing one bad client
+    // sample to distort the next turns.
+    const readinessSec = (videoReadyAt - audioArrivedAt) / 1000
+    turnAudioArrivedAtMs.current.delete(turnKey)
+    turnVideoReadyAtMs.current.delete(turnKey)
+    if (readinessSec < 0.02 || readinessSec > 1.5) return
+
+    const samples = turnVideoReadySamplesSec.current
+    samples.push(readinessSec)
+    if (samples.length > ADAPTIVE_PREROLL_SAMPLE_WINDOW) samples.shift()
+
+    const ordered = [...samples].sort((a, b) => a - b)
+    const p95 = ordered[Math.max(0, Math.ceil(ordered.length * 0.95) - 1)]
+    const nextPreroll = Math.min(
+      ADAPTIVE_PREROLL_MAX_SEC,
+      Math.max(ADAPTIVE_PREROLL_MIN_SEC, p95 + ADAPTIVE_PREROLL_SAFETY_SEC),
+    )
+    adaptiveTurnPrerollSec.current = nextPreroll
+    console.info(
+      `[av-preroll] turn=${turnKey} videoReady=${readinessSec.toFixed(3)}s ` +
+      `p95=${p95.toFixed(3)}s next=${nextPreroll.toFixed(3)}s n=${ordered.length}`,
+    )
+  }
+
+  const noteTurnVideoReady = (frame: FrameData) => {
+    if (
+      !frame.turnKey ||
+      frame.isIdle ||
+      frame.audioPtsSamples !== 0 ||
+      frame.frameIndex === undefined ||
+      frame.frameIndex < SPEECH_START_BUFFER_FRAMES - 1 ||
+      turnVideoReadyAtMs.current.has(frame.turnKey)
+    ) return
+
+    // frame_index is scoped to the first Wav2Lip segment.  Count the static
+    // frames still in front of this speech run: they remain part of the video
+    // timeline and must play through before audio starts.  This is local
+    // presentation timing only, never a request/credit sent back to backend.
+    let leadingIdleFrames = 0
+    for (const queuedFrame of framesQueue.current) {
+      if (!queuedFrame.isIdle) break
+      leadingIdleFrames += 1
+    }
+    turnVideoGateReady.current.add(frame.turnKey)
+    turnSpeechStartDelaySec.current.set(
+      frame.turnKey,
+      leadingIdleFrames / TARGET_FPS + AUDIO_START_SAFETY_SEC,
+    )
+    turnVideoReadyAtMs.current.set(frame.turnKey, performance.now())
+    keepTimingMapBounded(turnVideoReadyAtMs.current)
+    updateAdaptivePrerollSample(frame.turnKey)
+  }
+
+  const getLeadingIdleFrameCount = () => {
+    let leadingIdleFrames = 0
+    for (const queuedFrame of framesQueue.current) {
+      if (!queuedFrame.isIdle) break
+      leadingIdleFrames += 1
+    }
+    return leadingIdleFrames
+  }
+
+  const flushDirectAudioTimeline = () => {
+    const output = ensureAudioOutputGraph()
+    const now = output.context.currentTime
+    const packetsByTurn = new Map<string, Array<[string, PendingAudioPacket]>>()
+
+    for (const [segmentId, packet] of directAudioBySegment.current.entries()) {
+      if (scheduledDirectAudio.current.has(segmentId)) continue
+      const turnKey = turnKeyFromMeta(packet.meta)
+      if (!turnKey) continue
+      const packets = packetsByTurn.get(turnKey) || []
+      packets.push([segmentId, packet])
+      packetsByTurn.set(turnKey, packets)
+    }
+
+    // A turn is a strict sample sequence.  In particular, do not allow a
+    // later, already-decoded packet to create the turn origin while PTS=0 is
+    // still decoding.  That was the source of the mid-sentence frame freeze.
+    for (const [turnKey, packets] of packetsByTurn.entries()) {
+      packets.sort(([, left], [, right]) =>
+        (left.meta?.audio_pts_samples ?? 0) - (right.meta?.audio_pts_samples ?? 0)
+      )
+
+      while (true) {
+        const expectedPts = directTurnNextPtsSamples.current.get(turnKey)
+        const next = packets.find(([, packet]) => {
+          if (!packet.buffer) return false
+          const pts = packet.meta?.audio_pts_samples ?? 0
+          // The first packet must be the real beginning of the turn.  Later
+          // packets may differ by a few samples after browser-side WAV decode;
+          // a real gap remains blocked and is logged below.
+          return expectedPts === undefined
+            ? pts === 0
+            : Math.abs(pts - expectedPts) <= AUDIO_PTS_CONTINUITY_TOLERANCE_SAMPLES
+        })
+        if (!next) {
+          if (expectedPts !== undefined) {
+            const availablePts = packets
+              .filter(([, packet]) => Boolean(packet.buffer))
+              .map(([, packet]) => packet.meta?.audio_pts_samples ?? 0)
+              .join(",")
+            const signature = `${expectedPts}|${availablePts || "decoding"}`
+            if (directTurnBlockedPts.current.get(turnKey) !== signature) {
+              directTurnBlockedPts.current.set(turnKey, signature)
+              reportPlayback("pts_blocked", {
+                turn: turnKey,
+                expected_pts: expectedPts,
+                available_pts: availablePts || "decoding",
+              })
+              console.warn(
+                `[media-pts-blocked] turn=${turnKey} expected=${expectedPts} ` +
+                `available=${availablePts || "decoding"}`,
+              )
+            }
+          }
+          break
+        }
+
+        const [segmentId, packet] = next
+        const meta = packet.meta
+        const sampleRate = meta?.sample_rate || 16000
+        const ptsSamples = meta?.audio_pts_samples ?? 0
+        const ptsSeconds = ptsSamples / sampleRate
+        const existingOrigin = turnPlaybackOrigin.current.get(turnKey)
+        if (expectedPts !== undefined && ptsSamples !== expectedPts) {
+          reportPlayback("pts_tolerance", {
+            turn: turnKey,
+            segment: segmentId,
+            expected_pts: expectedPts,
+            actual_pts: ptsSamples,
+          })
+          console.info(
+            `[media-pts-tolerance] turn=${turnKey} segment=${segmentId} ` +
+            `expected=${expectedPts} actual=${ptsSamples}`,
+          )
+        }
+        directTurnBlockedPts.current.delete(turnKey)
+        // The first PCM packet must wait for decoded speech video.  The
+        // remaining idle tail is measured from the local FIFO at that exact
+        // handoff, so static frames are never deleted or skipped.
+        if (existingOrigin === undefined && !turnVideoGateReady.current.has(turnKey)) {
+          if (!directTurnGateWaitReported.current.has(turnKey)) {
+            directTurnGateWaitReported.current.add(turnKey)
+            reportPlayback("audio_wait_video_gate", {
+              turn: turnKey,
+              segment: segmentId,
+              queue: framesQueue.current.length,
+            })
+          }
+          break
+        }
+        // Do not reuse the static-tail count captured when speech video first
+        // arrived.  Idle frames keep playing while audio decode/scheduling is
+        // pending; the old frozen value could remain above the 0.8s horizon
+        // forever and deadlock the next reply.  Re-read the FIFO at every
+        // scheduling attempt, while still playing every frame in order.
+        const currentStartDelaySec = existingOrigin === undefined
+          ? getLeadingIdleFrameCount() / TARGET_FPS + AUDIO_START_SAFETY_SEC
+          : 0
+        if (existingOrigin === undefined) {
+          turnSpeechStartDelaySec.current.set(turnKey, currentStartDelaySec)
+        }
+        const requestedStart = existingOrigin === undefined
+          ? now + currentStartDelaySec
+          : existingOrigin + ptsSeconds
+
+        // Do not place audio more than the runway ahead of the hardware
+        // clock.  A later rAF tick resumes from this exact PTS.
+        if (requestedStart - now > AUDIO_SCHEDULE_AHEAD_SEC) {
+          if (!directTurnHorizonWaitReported.current.has(turnKey)) {
+            directTurnHorizonWaitReported.current.add(turnKey)
+            reportPlayback("audio_wait_horizon", {
+              turn: turnKey,
+              segment: segmentId,
+              wait_ms: Math.round((requestedStart - now) * 1000),
+              queue: framesQueue.current.length,
+            })
+          }
+          break
+        }
+
+        const startTime = playFromDecodedBuffer(packet.buffer, packet.id, requestedStart)
+        if (startTime === null) break
+
+        if (existingOrigin === undefined) {
+          turnPlaybackOrigin.current.set(turnKey, startTime)
+        }
+        directTurnGateWaitReported.current.delete(turnKey)
+        directTurnHorizonWaitReported.current.delete(turnKey)
+        const durationSamples = Math.max(
+          1,
+          meta?.duration_samples ?? Math.round(packet.buffer.duration * sampleRate),
+        )
+        directTurnNextPtsSamples.current.set(turnKey, ptsSamples + durationSamples)
+        segmentPlaybackStart.current.set(segmentId, startTime)
+        scheduledDirectAudio.current.add(segmentId)
+        directAudioBySegment.current.delete(segmentId)
+        reportPlayback("audio_scheduled", {
+          turn: turnKey,
+          segment: segmentId,
+          pts: ptsSamples,
+          start_delay_ms: Math.round((startTime - now) * 1000),
+          queue: framesQueue.current.length,
+        })
+        const packetIndex = packets.findIndex(([id]) => id === segmentId)
+        if (packetIndex >= 0) packets.splice(packetIndex, 1)
+        console.log(
+          `[media-timeline] audio scheduled segment=${segmentId} ` +
+          `pts=${ptsSeconds.toFixed(3)}s start=${startTime.toFixed(3)}s ` +
+          `preroll=${existingOrigin === undefined
+            ? (turnSpeechStartDelaySec.current.get(turnKey) ?? AUDIO_START_SAFETY_SEC).toFixed(3)
+            : "continue"}s`
+        )
+      }
     }
   }
 
@@ -731,7 +1125,7 @@ export default function Home() {
         const silentAudioId = firstFrame.audioId
 
         // 释放当前帧的资源
-        URL.revokeObjectURL(firstFrame.url)
+        releaseFrame(firstFrame)
 
         // 移除队列中所有具有相同audioId的帧
         let skippedCount = 1 // 已经跳过了一帧
@@ -742,7 +1136,7 @@ export default function Home() {
           const nextFrame = framesQueue.current[i]
           if (nextFrame.audioId === silentAudioId) {
             // 释放资源
-            URL.revokeObjectURL(nextFrame.url)
+            releaseFrame(nextFrame)
             skippedCount++
           } else {
             // 保留不相关的帧
@@ -783,40 +1177,364 @@ export default function Home() {
   const TARGET_FPS = 25
   const FRAME_TIME = 1000 / TARGET_FPS
   const TOLERANCE = 3
-  const MIN_START_BUFFER = 3 // audio is master; keep video prebuffer small so it follows speech
-  const MAX_FRAME_QUEUE = 75
-  const HARD_MAX_FRAME_QUEUE = 100
+  // A 25 fps stream has a 40 ms frame budget.  250 ms is deliberately much
+  // larger than ordinary decode jitter, but short enough that one pathological
+  // JPEG cannot freeze all newer frames for a visible beat.
+  const JPEG_DECODE_HEAD_TIMEOUT_MS = 250
+  // Start a new speech run with 5 decoded frames (200 ms).  Once audio has
+  // started, retain an 8-frame / 320 ms warning lead for normal jitter.
+  const MIN_START_BUFFER = SPEECH_START_BUFFER_FRAMES
+  const VIDEO_LOW_WATER_FRAMES = SPEECH_VIDEO_LEAD_FRAMES
+  const VIDEO_DISPLAY_GAP_WARN_MS = 60
+  // Keep lip-sync close without treating ordinary browser/JPEG jitter as a
+  // reason to throw away a speaking frame.  At 25 fps this is 120 ms (three
+  // frames), which is short enough to remain visually aligned with speech.
+  const MAX_VIDEO_LAG_SEC = 3 / TARGET_FPS
+
+  const scheduleSegmentAudio = (frame: FrameData): number | undefined => {
+    const timelineKey = frame.segmentId || frame.audioId
+    if (!timelineKey) return undefined
+
+    const existingStart = segmentPlaybackStart.current.get(timelineKey)
+    if (existingStart !== undefined) return existingStart
+    if (!frame.hasAudio || !frame.audioId || playedAudioIds.current.has(frame.audioId)) {
+      return undefined
+    }
+
+    const decodedBuffer = frame.decodedAudioBuffer || frame.audioPacket?.buffer
+    if (!decodedBuffer) return undefined
+
+    playedAudioIds.current.add(frame.audioId)
+    const startTime = playFromDecodedBuffer(decodedBuffer, frame.audioId)
+    if (startTime === null) return undefined
+
+    segmentPlaybackStart.current.set(timelineKey, startTime)
+    // Segment IDs are monotonically produced per turn. Keep this map bounded
+    // across a long conversation without losing active timing.
+    while (segmentPlaybackStart.current.size > 128) {
+      const oldestKey = segmentPlaybackStart.current.keys().next().value
+      if (oldestKey === undefined) break
+      segmentPlaybackStart.current.delete(oldestKey)
+    }
+    return startTime
+  }
+
+  const releaseFrame = (frame: FrameData) => {
+    if (frame.imageSource instanceof ImageBitmap) {
+      frame.imageSource.close()
+    }
+    URL.revokeObjectURL(frame.url)
+  }
+
+  const clearCanvas = () => {
+    const canvas = canvasRef.current
+    const context = canvas?.getContext("2d")
+    if (canvas && context) context.clearRect(0, 0, canvas.width, canvas.height)
+  }
+
+  const resetVideoFrameBuffers = () => {
+    frameDecodeGeneration.current += 1
+    framesQueue.current.forEach(releaseFrame)
+    framesQueue.current = []
+    decodedFramesPending.current.forEach(releaseFrame)
+    decodedFramesPending.current.clear()
+    decodingFramesPending.current.forEach(({ frame, timer }) => {
+      if (timer !== null) clearTimeout(timer)
+      releaseFrame(frame)
+    })
+    decodingFramesPending.current.clear()
+    skippedDecodeSequences.current.clear()
+    incomingFrameSequence.current = 0
+    nextReadyFrameSequence.current = 0
+    latestPresentedVideoSeq.current = -1
+    lastSentPresentationAckSeq.current = -1
+    lastPresentationAckAtMs.current = 0
+    if (presentationAckTimer.current !== null) {
+      clearTimeout(presentationAckTimer.current)
+      presentationAckTimer.current = null
+    }
+    playbackPrimed.current = false
+    speechLowWaterActive.current = false
+    idleLowWaterReported.current = false
+    clearCanvas()
+  }
 
   const enqueueFrame = (frame: FrameData) => {
+    // The packet is already atomically paired and decoded. Schedule audio as
+    // soon as its first frame enters the queue so adjacent segments remain
+    // continuous; presentation below still waits for the returned clock time.
+    if (frame.hasAudio) scheduleSegmentAudio(frame)
     framesQueue.current.push(frame)
-    // A Wav2Lip batch arrives as a burst.  Avoid deleting a whole segment when
-    // catching up; that caused paragraph-sized visual jumps.  Prefer shedding
-    // old non-audio frames while preserving the audio anchor frame.
-    while (framesQueue.current.length > HARD_MAX_FRAME_QUEUE) {
-      let dropIndex = framesQueue.current.findIndex((queuedFrame) => !queuedFrame.hasAudio)
-      if (dropIndex < 0) {
-        dropIndex = 0
+    noteTurnVideoReady(frame)
+    if (!frame.isIdle && framesQueue.current.length >= VIDEO_LOW_WATER_FRAMES) {
+      speechLowWaterActive.current = false
+    }
+    // Never discard a future frame here.  TTS audio is intentionally
+    // independent and can arrive far ahead of the playout clock; deleting a
+    // FIFO frame by count creates a hole in the video timeline.  Backend
+    // production is deliberately independent of this browser FIFO.
+  }
+
+  const drainDecodedFramesInOrder = () => {
+    while (true) {
+      const sequence = nextReadyFrameSequence.current
+      const next = decodedFramesPending.current.get(sequence)
+      if (next) {
+        decodedFramesPending.current.delete(sequence)
+        nextReadyFrameSequence.current += 1
+        enqueueFrame(next)
+        if (!videoStarted) setVideoStarted(true)
+        continue
       }
-      const stale = framesQueue.current.splice(dropIndex, 1)[0]
+      // Only a decode explicitly declared stale may be bypassed.  Normal
+      // out-of-order JPEGs still wait here, preserving the source-frame order.
+      if (skippedDecodeSequences.current.delete(sequence)) {
+        nextReadyFrameSequence.current += 1
+        continue
+      }
+      break
+    }
+  }
+
+  const enqueueDecodedFrame = (frame: FrameData) => {
+    const sequence = incomingFrameSequence.current++
+    const decodeGeneration = frameDecodeGeneration.current
+    const receivedAtMs = performance.now()
+    frame.receivedAtMs = receivedAtMs
+
+    const bypassStalledHeadDecode = () => {
+      const pending = decodingFramesPending.current.get(sequence)
+      if (
+        !pending ||
+        pending.frame !== frame ||
+        decodeGeneration !== frameDecodeGeneration.current
+      ) return
+
+      // A later frame may have arrived first. Do not relax ordering unless
+      // this exact sequence is now the head that blocks presentation.
+      if (sequence !== nextReadyFrameSequence.current) {
+        pending.timer = setTimeout(bypassStalledHeadDecode, 25)
+        return
+      }
+
+      decodingFramesPending.current.delete(sequence)
+      skippedDecodeSequences.current.add(sequence)
+      releaseFrame(frame)
+      playbackTelemetry.current.slowDecodes += 1
+      reportPlayback("jpeg_decode_head_timeout", {
+        sequence,
+        wait_ms: Math.round(performance.now() - receivedAtMs),
+        queued_decoded: decodedFramesPending.current.size,
+      })
+      console.warn(
+        `[video-decode] bypass stalled head jpeg seq=${sequence} ` +
+        `wait=${(performance.now() - receivedAtMs).toFixed(1)}ms`,
+      )
+      drainDecodedFramesInOrder()
+    }
+
+    const timer = setTimeout(bypassStalledHeadDecode, JPEG_DECODE_HEAD_TIMEOUT_MS)
+    decodingFramesPending.current.set(sequence, { frame, timer })
+
+    const commitDecoded = (source: ImageBitmap | HTMLImageElement) => {
+      const pending = decodingFramesPending.current.get(sequence)
+      if (
+        decodeGeneration !== frameDecodeGeneration.current ||
+        !pending ||
+        pending.frame !== frame
+      ) {
+        if (source instanceof ImageBitmap) source.close()
+        URL.revokeObjectURL(frame.url)
+        return
+      }
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      decodingFramesPending.current.delete(sequence)
+      frame.imageSource = source
+      frame.decodedAtMs = performance.now()
+      frame.decodeMs = frame.decodedAtMs - receivedAtMs
+      if (frame.decodeMs > 20) {
+        playbackTelemetry.current.slowDecodes += 1
+        console.warn(`[video-decode] slow jpeg decode ${frame.decodeMs.toFixed(1)}ms seq=${sequence}`)
+      }
+      decodedFramesPending.current.set(sequence, frame)
+      drainDecodedFramesInOrder()
+    }
+
+    const failDecode = (error: unknown) => {
+      console.warn("[video-decode] JPEG decode failed", error)
+      const pending = decodingFramesPending.current.get(sequence)
+      if (pending?.frame !== frame) return
+      if (pending.timer !== null) clearTimeout(pending.timer)
+      decodingFramesPending.current.delete(sequence)
+      skippedDecodeSequences.current.add(sequence)
+      releaseFrame(frame)
+      drainDecodedFramesInOrder()
+    }
+
+    if (typeof createImageBitmap === "function") {
+      createImageBitmap(frame.blob).then(commitDecoded).catch(() => {
+        const image = new Image()
+        image.onload = () => commitDecoded(image)
+        image.onerror = failDecode
+        image.src = frame.url
+      })
+    } else {
+      const image = new Image()
+      image.onload = () => commitDecoded(image)
+      image.onerror = failDecode
+      image.src = frame.url
+    }
+  }
+
+  const drawFrameToCanvas = (frame: FrameData): boolean => {
+    const canvas = canvasRef.current
+    const source = frame.imageSource
+    if (!canvas || !source) {
+      releaseFrame(frame)
+      return false
+    }
+    const width = source instanceof ImageBitmap ? source.width : source.naturalWidth
+    const height = source instanceof ImageBitmap ? source.height : source.naturalHeight
+    const context = canvas.getContext("2d", { alpha: false })
+    if (!context || width <= 0 || height <= 0) {
+      releaseFrame(frame)
+      return false
+    }
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width
+      canvas.height = height
+    }
+    context.drawImage(source, 0, 0, width, height)
+    releaseFrame(frame)
+    return true
+  }
+
+  const discardOverdueVideoFrames = () => {
+    const context = audioPlaybackContext.current
+    if (!context) return 0
+
+    let dropped = 0
+    while (framesQueue.current.length > 0) {
+      const candidate = framesQueue.current[0]
+      // Static frames are Wav2Lip source-motion continuity, not stale copies
+      // of speech. They must play through in FIFO order and are never subject
+      // to the audio catch-up drop rule.
+      if (candidate.isIdle) break
+      const timelineKey = candidate.segmentId || candidate.audioId
+      const segmentStart = timelineKey
+        ? (segmentPlaybackStart.current.get(timelineKey) ?? scheduleSegmentAudio(candidate))
+        : undefined
+
+      // Legacy/idle packets without a shared audio PTS keep their existing
+      // FIFO behavior.  Only speech frames with an exact audio clock may be
+      // discarded for catch-up.
+      if (segmentStart === undefined || candidate.frameIndex === undefined) break
+
+      const framePts = segmentStart + Math.max(0, candidate.frameIndex) / TARGET_FPS
+      if (context.currentTime - framePts <= MAX_VIDEO_LAG_SEC) break
+
+      // Do not make a late frame disappear unless the following talking frame
+      // is already decoded and belongs to the same reply.  If it is the last
+      // ready frame, drawing it a little late preserves motion continuity and
+      // avoids the visible freeze that occurred when a brief rAF/decode wobble
+      // emptied the queue.
+      const successor = framesQueue.current[1]
+      if (!successor || successor.isIdle || successor.turnKey !== candidate.turnKey) break
+
+      const stale = framesQueue.current.shift()
       if (stale) {
-        URL.revokeObjectURL(stale.url)
+        releaseFrame(stale)
+        dropped += 1
       }
     }
+    return dropped
   }
 
   // 处理帧队列，使用 rAF timestamp 控制 25fps 稳定输出
   const processFrameQueue = (timestamp: number) => {
     if (!isConnected) return
     if (processingFrame.current) return
+    flushDirectAudioTimeline()
     if (framesQueue.current.length === 0) {
+      const context = audioPlaybackContext.current
+      if (context && scheduledEndTime.current > context.currentTime + 0.02 && !speechLowWaterActive.current) {
+        speechLowWaterActive.current = true
+        playbackTelemetry.current.speechUnderruns += 1
+        reportPlayback("speech_underrun", {
+          queue: 0,
+          audio_ahead_ms: Math.round((scheduledEndTime.current - context.currentTime) * 1000),
+        })
+        console.warn(`[video-buffer] speech underrun: queue=0 audioAhead=${(scheduledEndTime.current - context.currentTime).toFixed(3)}s`)
+      }
       playbackPrimed.current = false
       return
     }
 
     if (!playbackPrimed.current) {
-      if (framesQueue.current.length < MIN_START_BUFFER) return
+      // Idle is still generated in 4-frame units so a new speech turn does
+      // not wait behind a long Wav2Lip request.  However, starting after only
+      // three decoded frames leaves just 120 ms of runway.  A normal 100 ms
+      // idle render plus browser/report jitter can then exhaust the FIFO.
+      // Static output is now driven solely by the backend media clock.  Hold
+      // one 12-frame / 480ms local runway before its first presentation so a
+      // short decode or browser scheduling wobble cannot immediately starve
+      // the canvas.  This is a display gate, not a feedback signal to the
+      // server.
+      const requiredStartFrames = framesQueue.current[0]?.isIdle ? IDLE_START_BUFFER_FRAMES : MIN_START_BUFFER
+      if (framesQueue.current.length < requiredStartFrames) return
       playbackPrimed.current = true
       lastFrameTime.current = timestamp - FRAME_TIME
+    }
+
+    // Audio is the master clock.  If a speaking JPEG is already more than a
+    // frame late, it can no longer be displayed in sync; discard only that
+    // obsolete visual frame and paint the next due frame immediately.  This
+    // must never delay or interrupt the audio timeline.
+    const droppedForCatchup = discardOverdueVideoFrames()
+    if (framesQueue.current.length === 0) return
+    if (droppedForCatchup > 0) {
+      lastFrameTime.current = timestamp - FRAME_TIME
+    }
+
+    // Do not render any frame from a scheduled segment before the shared
+    // AudioContext timeline reaches its corresponding Wav2Lip frame PTS.
+    const nextFrame = framesQueue.current[0]
+    const activeContext = audioPlaybackContext.current
+    if (
+      !nextFrame.isIdle &&
+      framesQueue.current.length < VIDEO_LOW_WATER_FRAMES &&
+      activeContext &&
+      scheduledEndTime.current > activeContext.currentTime + 0.02 &&
+      !speechLowWaterActive.current
+    ) {
+      speechLowWaterActive.current = true
+      playbackTelemetry.current.speechUnderruns += 1
+      reportPlayback("speech_low_water", {
+        queue: framesQueue.current.length,
+        audio_ahead_ms: Math.round((scheduledEndTime.current - activeContext.currentTime) * 1000),
+        segment: nextFrame.segmentId || "unknown",
+      })
+      console.warn(`[video-buffer] low water: queue=${framesQueue.current.length} audioAhead=${(scheduledEndTime.current - activeContext.currentTime).toFixed(3)}s`)
+    }
+    const timelineKey = nextFrame.segmentId || nextFrame.audioId
+    const segmentStart = timelineKey
+      ? (segmentPlaybackStart.current.get(timelineKey) ?? scheduleSegmentAudio(nextFrame))
+      : undefined
+
+    // Speech video is never allowed to start on arrival order alone.  Until
+    // its direct-TTS audio has a concrete AudioContext start time, keep the
+    // frame buffered; idle footage remains free-running.
+    if (!nextFrame.isIdle && nextFrame.segmentId && segmentStart === undefined) return
+
+    if (
+      segmentStart !== undefined &&
+      nextFrame.frameIndex !== undefined &&
+      audioPlaybackContext.current
+    ) {
+      const videoPts = segmentStart + Math.max(0, nextFrame.frameIndex) / TARGET_FPS
+      // A tiny margin avoids waiting a whole browser refresh after the audio
+      // clock crosses the frame boundary.
+      if (audioPlaybackContext.current.currentTime + 0.002 < videoPts) return
     }
 
     // 帧率控制：距离上次播放不足一帧时间则跳过
@@ -846,20 +1564,28 @@ export default function Home() {
       currentFrameAudioId.current = frame.audioId || null;
 
       // 释放之前的URL
-      if (currentImageUrl.current) {
-        URL.revokeObjectURL(currentImageUrl.current)
+      const nowMs = performance.now()
+      if (lastPresentedAtMs.current > 0) {
+        const displayGapMs = nowMs - lastPresentedAtMs.current
+        if (displayGapMs > VIDEO_DISPLAY_GAP_WARN_MS && !frame.isIdle) {
+          playbackTelemetry.current.displayGaps += 1
+          reportPlayback("speech_display_gap", {
+            gap_ms: Math.round(displayGapMs),
+            queue: framesQueue.current.length,
+            segment: frame.segmentId || "unknown",
+          })
+          console.warn(
+            `[video-display] gap=${displayGapMs.toFixed(1)}ms queue=${framesQueue.current.length} ` +
+            `decode=${(frame.decodeMs || 0).toFixed(1)}ms segment=${frame.segmentId || "unknown"}`
+          )
+        }
       }
+      lastPresentedAtMs.current = nowMs
+      drawFrameToCanvas(frame)
 
-      // Update the already-mounted image directly. React state updates for
-      // every JPEG caused the whole page to render on each video frame.
-      if (imageRef.current) {
-        imageRef.current.src = frame.url
-        currentImageUrl.current = frame.url
-      }
-
-      // Audio normally starts when its packet is decoded.  This block is only
-      // a fallback for legacy packets or decode races where the audio was not
-      // already scheduled by the audio-clock path.
+      // Modern packets are scheduled when their decoded first frame enters
+      // the queue. This remains a compatibility fallback for legacy packets
+      // that carry no decoded buffer or segment metadata.
       if (frame.hasAudio && frame.audioData && frame.audioId && !playedAudioIds.current.has(frame.audioId)) {
         playedAudioIds.current.add(frame.audioId)
         const decodedBuf = frame.decodedAudioBuffer || frame.audioPacket?.buffer
@@ -890,37 +1616,21 @@ export default function Home() {
       rafId = requestAnimationFrame(rafLoop)
       setFrameInterval(rafId)
 
-      // 每500毫秒发送一次队列长度
-      queueLengthSender.current = setInterval(() => {
-        sendQueueLength();
-      }, 200);
-
       return () => {
         cancelAnimationFrame(rafId)
-        if (queueLengthSender.current) {
-          clearInterval(queueLengthSender.current);
-        }
       }
     } else {
       if (frameInterval !== null) {
         cancelAnimationFrame(frameInterval)
         setFrameInterval(null)
       }
-      if (queueLengthSender.current) {
-        clearInterval(queueLengthSender.current);
-        queueLengthSender.current = null;
-      }
+      queueLengthSender.current = null;
     }
   }, [isConnected])
 
   // 清理之前的图片URL
   useEffect(() => {
-    return () => {
-      if (currentImageUrl.current) {
-        URL.revokeObjectURL(currentImageUrl.current)
-        currentImageUrl.current = null
-      }
-    }
+    return () => resetVideoFrameBuffers()
   }, [])
 
   // 在useEffect部分添加权限检查
@@ -934,7 +1644,7 @@ export default function Home() {
   // at the viewer's PC when the UI is opened through the server IP.
   useEffect(() => {
     const wsScheme = window.location.protocol === "https:" ? "wss" : "ws"
-    setServerUrl(`${wsScheme}://${window.location.hostname}:14001`)
+    setServerUrl(`${wsScheme}://${window.location.hostname}:3001`)
   }, [])
 
   // // 处理页面可见性变化 - 防止后台标签页音频暂停
@@ -978,13 +1688,7 @@ export default function Home() {
       setIsConnected(false)
       setIsConnecting(true)
       setError("连接中断，正在自动重连…")
-      framesQueue.current.forEach((frame) => URL.revokeObjectURL(frame.url))
-      framesQueue.current = []
-      playbackPrimed.current = false
-      if (currentImageUrl.current) {
-        URL.revokeObjectURL(currentImageUrl.current)
-        currentImageUrl.current = null
-      }
+      resetVideoFrameBuffers()
       setVideoStarted(false)
       reconnectTimerRef.current = setTimeout(() => {
         reconnectTimerRef.current = null
@@ -997,8 +1701,7 @@ export default function Home() {
       const audioSocket = new WebSocket(`${serverUrl}/audio/${token}`)
       audioSocketRef.current = audioSocket
 
-      framesQueue.current = []
-      playbackPrimed.current = false
+      resetVideoFrameBuffers()
 
       audioSocket.binaryType = "arraybuffer"
 
@@ -1006,15 +1709,50 @@ export default function Home() {
         console.log("Audio WebSocket connected")
 
         // Connect to video WebSocket after audio is connected
-        const videoSocket = new WebSocket(`${serverUrl.replace("14001", "14002")}/video/${token}`)
+        const mediaServerUrl = serverUrl.replace(":3001", ":3002")
+        const videoSocket = new WebSocket(`${mediaServerUrl}/video/${token}`)
         videoSocket.binaryType = "arraybuffer"
         videoSocketRef.current = videoSocket
+        let mediaAudioSocket: WebSocket | null = null
 
         videoSocket.onopen = () => {
           console.log("Video WebSocket connected")
           if (attempt !== connectionAttemptRef.current) {
             videoSocket.close()
             return
+          }
+          // TTS audio has its own WebSocket, so it cannot serialize ahead of
+          // JPEGs on the video transport during a long response.
+          mediaAudioSocket = new WebSocket(`${mediaServerUrl}/media_audio/${token}`)
+          mediaAudioSocket.binaryType = "arraybuffer"
+          mediaAudioSocketRef.current = mediaAudioSocket
+          mediaAudioSocket.onopen = () => {
+            if (attempt !== connectionAttemptRef.current) {
+              mediaAudioSocket?.close()
+              return
+            }
+            console.log("Media audio WebSocket connected")
+          }
+          mediaAudioSocket.onmessage = (event) => {
+            void handleVideoMessage(event).catch((messageError) => {
+              console.error("Media audio packet processing failed:", messageError)
+            })
+          }
+          mediaAudioSocket.onerror = (error) => {
+            console.error("Media audio WebSocket error:", error)
+            if (attempt !== connectionAttemptRef.current) return
+            mediaAudioSocket?.close()
+            videoSocket.close()
+            audioSocket.close()
+            scheduleReconnect()
+          }
+          mediaAudioSocket.onclose = () => {
+            console.log("Media audio WebSocket closed")
+            if (attempt !== connectionAttemptRef.current) return
+            setIsConnected(false)
+            if (videoSocket.readyState === WebSocket.OPEN) videoSocket.close()
+            if (audioSocket.readyState === WebSocket.OPEN) audioSocket.close()
+            scheduleReconnect()
           }
           setIsConnected(true)
           setIsConnecting(false)
@@ -1026,9 +1764,14 @@ export default function Home() {
         }
 
         videoSocket.onmessage = (event) => {
-          void handleVideoMessage(event).catch((messageError) => {
-            console.error("Video packet processing failed:", messageError)
-          })
+          // A 0x11 audio packet is immediately followed by its 0x12 first
+          // image. Serialize asynchronous decoding so the image cannot enter
+          // the playback queue before its exact AudioBuffer is ready.
+          videoMessageChain.current = videoMessageChain.current
+            .then(() => handleVideoMessage(event))
+            .catch((messageError) => {
+              console.error("Video packet processing failed:", messageError)
+            })
         }
 
         videoSocket.onerror = (error) => {
@@ -1036,6 +1779,7 @@ export default function Home() {
           setError("Failed to connect to video server")
           setIsConnecting(false)
           setIsConnected(false)
+          mediaAudioSocket?.close()
           audioSocket.close()
           scheduleReconnect()
         }
@@ -1044,12 +1788,12 @@ export default function Home() {
           console.log("Video WebSocket closed")
           if (attempt !== connectionAttemptRef.current) return
           setIsConnected(false)
+          mediaAudioSocket?.close()
           if (audioSocket.readyState === WebSocket.OPEN) {
             audioSocket.close()
           }
           // 清空帧队列
-          framesQueue.current = []
-          playbackPrimed.current = false
+          resetVideoFrameBuffers()
           scheduleReconnect()
         }
       }
@@ -1075,6 +1819,9 @@ export default function Home() {
         setIsConnected(false)
         if (videoSocketRef.current?.readyState === WebSocket.OPEN) {
           videoSocketRef.current.close()
+        }
+        if (mediaAudioSocketRef.current?.readyState === WebSocket.OPEN) {
+          mediaAudioSocketRef.current.close()
         }
         scheduleReconnect()
       }
@@ -1124,6 +1871,11 @@ export default function Home() {
       videoSocketRef.current = null
     }
 
+    if (mediaAudioSocketRef.current) {
+      mediaAudioSocketRef.current.close()
+      mediaAudioSocketRef.current = null
+    }
+
     setIsConnected(false)
 
     // 清理音频资源
@@ -1162,12 +1914,7 @@ export default function Home() {
 
     setIsRecording(false)
 
-    // 清理图片URL
-    if (currentImageUrl.current) {
-      URL.revokeObjectURL(currentImageUrl.current)
-      currentImageUrl.current = null
-      if (imageRef.current) imageRef.current.src = "/placeholder.svg"
-    }
+    clearCanvas()
 
     // 停止音频可视化
     if (animationFrameRef.current) {
@@ -1176,15 +1923,25 @@ export default function Home() {
     }
 
     // 清空帧队列并释放所有URL
-    framesQueue.current.forEach((frame) => {
-      URL.revokeObjectURL(frame.url)
-    })
-    framesQueue.current = []
-    playbackPrimed.current = false
+    resetVideoFrameBuffers()
 
     // 清理待处理的音频
     pendingAudio.current = null
     pendingAudioBySegment.current.clear()
+    directAudioBySegment.current.clear()
+    scheduledDirectAudio.current.clear()
+    turnPlaybackOrigin.current.clear()
+    turnAudioArrivedAtMs.current.clear()
+    turnVideoReadyAtMs.current.clear()
+    turnVideoGateReady.current.clear()
+    turnSpeechStartDelaySec.current.clear()
+    turnVideoReadySamplesSec.current = []
+    adaptiveTurnPrerollSec.current = ADAPTIVE_PREROLL_DEFAULT_SEC
+    directTurnNextPtsSamples.current.clear()
+    directTurnBlockedPts.current.clear()
+    directTurnGateWaitReported.current.clear()
+    directTurnHorizonWaitReported.current.clear()
+    segmentPlaybackStart.current.clear()
     videoMessageChain.current = Promise.resolve()
     currentAudioId.current = null
     playedAudioIds.current.clear()
@@ -1289,11 +2046,79 @@ export default function Home() {
       return
     }
 
-    const data = new Uint8Array(event.data)
+        const data = new Uint8Array(event.data)
     const packet = parseMediaPacket(data)
     const meta = packet.meta
     const segmentKey = segmentKeyFromMeta(meta)
     const messageType = data[0] // 第一个字节是类型
+
+    if (messageType === 0x21) {
+      // Direct TTS audio: it intentionally does not wait for Wav2Lip.  The
+      // first eight decoded video frames of a turn gate only the initial start; every
+      // later audio segment is scheduled by its own media PTS.
+      try {
+        const audioData = packet.payload
+        if (audioData.length === 0) return
+        const audioId = segmentKey || generateAudioId()
+        const directPacket: PendingAudioPacket = {
+          data: audioData,
+          buffer: null,
+          id: audioId,
+          meta,
+        }
+        if (segmentKey) {
+          directAudioBySegment.current.set(segmentKey, directPacket)
+        }
+
+        // Measure from the first direct-TTS packet of a turn to the eighth
+        // decoded matching JPEG. This is the real client-side A/V readiness
+        // time used to choose the preroll for later turns.
+        const turnKey = turnKeyFromMeta(meta)
+        if (turnKey && (meta?.audio_pts_samples ?? 0) === 0) {
+          turnAudioArrivedAtMs.current.set(turnKey, performance.now())
+          keepTimingMapBounded(turnAudioArrivedAtMs.current)
+          updateAdaptivePrerollSample(turnKey)
+        }
+
+        const output = ensureAudioOutputGraph()
+        const decodeStartedAt = performance.now()
+        reportPlayback("audio_decode_start", {
+          turn: turnKey || "unknown",
+          segment: segmentKey || audioId,
+          pts: meta?.audio_pts_samples ?? 0,
+          bytes: audioData.byteLength,
+        })
+        // Register the segment synchronously, then decode outside the
+        // WebSocket message chain.  Awaiting decodeAudioData here meant one
+        // slow browser decode stopped every later audio and JPEG packet behind
+        // it, which is exactly the failure pattern seen at the second reply.
+        directPacket.decodePromise = output.context.decodeAudioData(
+          audioData.buffer.slice(0) as ArrayBuffer
+        )
+        void directPacket.decodePromise.then((audioBuffer) => {
+          directPacket.buffer = audioBuffer
+          reportPlayback("audio_decode_done", {
+            turn: turnKey || "unknown",
+            segment: segmentKey || audioId,
+            pts: meta?.audio_pts_samples ?? 0,
+            decode_ms: Math.round(performance.now() - decodeStartedAt),
+            samples: audioBuffer.length,
+          })
+          flushDirectAudioTimeline()
+        }).catch((decodeErr) => {
+          reportPlayback("audio_decode_failed", {
+            turn: turnKey || "unknown",
+            segment: segmentKey || audioId,
+            pts: meta?.audio_pts_samples ?? 0,
+            error: String(decodeErr),
+          })
+          console.error("Direct TTS audio decode failed:", decodeErr)
+        })
+      } catch (decodeErr) {
+        console.error("Direct TTS audio decode failed:", decodeErr)
+      }
+      return
+    }
 
     if (messageType === 0x01 || messageType === 0x12) {
       // 接收图片数据
@@ -1301,6 +2126,7 @@ export default function Home() {
         const imgData = packet.payload
         const imgBlob = new Blob([imgData], { type: "image/jpeg" })
         const imgUrl = URL.createObjectURL(imgBlob)
+        const isIdleFrame = meta?.is_idle === true || segmentKey?.startsWith("idle:") === true
         // A frame without audio is still a valid video frame. Idle frames are
         // intentionally audio-free to keep the mouth still, so the image view
         // must mount as soon as the first image packet arrives.
@@ -1344,11 +2170,15 @@ export default function Home() {
             isSilent: isSilent,
             audioId: audioForFrame.id,
             segmentId: segmentKey,
+            turnKey: turnKeyFromMeta(meta),
+            audioPtsSamples: meta?.audio_pts_samples,
             frameIndex: meta?.frame_index,
+            isIdle: isIdleFrame,
+            videoSeq: meta?.video_seq,
           }
 
           // 添加到队列
-          enqueueFrame(frame)
+          enqueueDecodedFrame(frame)
 
           if (isTestMode && isSilent) {
             console.log(`检测到静音音频，ID: ${audioForFrame.id}`)
@@ -1375,11 +2205,15 @@ export default function Home() {
             hasAudio: false,
             audioId: segmentKey || currentAudioId.current || undefined,
             segmentId: segmentKey,
+            turnKey: turnKeyFromMeta(meta),
+            audioPtsSamples: meta?.audio_pts_samples,
             frameIndex: meta?.frame_index,
+            isIdle: isIdleFrame,
+            videoSeq: meta?.video_seq,
           }
 
           // 添加到队列
-          enqueueFrame(frame)
+          enqueueDecodedFrame(frame)
         }
       } catch (error) {
         console.error("处理图片数据出错:", error)
@@ -1403,26 +2237,21 @@ export default function Home() {
           pendingAudioBySegment.current.set(segmentKey, pendingPacket)
         }
 
-        // 立即预解码音频，缓存结果供首帧到达时同步播放
+        // Decode before releasing the following first image from the
+        // serialized WebSocket chain. Playback itself is intentionally
+        // deferred until that first image reaches its AudioContext PTS.
         try {
           const output = ensureAudioOutputGraph()
-          const audioBuffer = await output.context.decodeAudioData(
+          pendingPacket.decodePromise = output.context.decodeAudioData(
             audioData.buffer.slice(0) as ArrayBuffer
           )
+          const audioBuffer = await pendingPacket.decodePromise
           if (pendingAudio.current && pendingAudio.current.id === audioId) {
             pendingAudio.current.buffer = audioBuffer
           }
           const mappedPacket = segmentKey ? pendingAudioBySegment.current.get(segmentKey) : undefined
           if (mappedPacket && mappedPacket.id === audioId) {
             mappedPacket.buffer = audioBuffer
-          }
-
-          // Schedule speech as soon as it is decoded.  Do not wait for the
-          // corresponding video's first frame; video is allowed to chase/drop,
-          // but audio must remain continuous.
-          if (!playedAudioIds.current.has(audioId)) {
-            playedAudioIds.current.add(audioId)
-            playFromDecodedBuffer(audioBuffer, audioId)
           }
 
           if (isTestMode) {
@@ -1441,7 +2270,7 @@ export default function Home() {
           }
         }
 
-        console.log(`收到音频并已按音频主时钟排队播放，ID: ${audioId}`)
+        console.log(`收到音频并完成预解码，等待匹配首帧按同一时间线起播，ID: ${audioId}`)
 
         // 测试模式下自动下载原始音频
         if (isTestMode) {
@@ -1652,12 +2481,28 @@ export default function Home() {
   }, [])
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center p-4 bg-gray-50">
-      <Card className="w-full max-w-3xl">
-        <CardHeader>
-          <CardTitle className="text-center">苏轼虚拟人交互系统</CardTitle>
+    <main
+      className="min-h-screen bg-[#172028] p-4 text-[#edf2ed] sm:p-7 lg:p-10"
+      style={{
+        backgroundImage:
+          "linear-gradient(118deg, rgba(13, 27, 28, 0.48) 0%, rgba(31, 44, 38, 0.24) 48%, rgba(20, 30, 29, 0.42) 100%), url('/images/su-shi-landscape.png')",
+        backgroundPosition: "center",
+        backgroundSize: "cover",
+        backgroundAttachment: "fixed",
+      }}
+    >
+      <Card className="mx-auto w-full max-w-[1040px] overflow-hidden border-[#d6c49d]/35 bg-[#102127]/68 text-[#edf2ed] shadow-[0_32px_100px_rgba(5,12,14,0.38)] backdrop-blur-sm">
+        <CardHeader className="relative flex-row items-center justify-between border-b border-[#d6c49d]/25 bg-[#102127]/45 px-5 py-5 sm:px-8">
+          <div className="relative pl-4">
+            <span className="absolute bottom-1 left-0 top-1 w-px bg-[#d6b66d]" />
+            <CardTitle className="font-serif text-xl tracking-[0.24em] text-[#ebd69c] sm:text-2xl">苏轼</CardTitle>
+          </div>
+          <div className="flex items-center gap-2 rounded-full border border-[#d6c49d]/20 bg-[#16312e]/65 px-3 py-1.5 text-xs text-[#d5ddd4] shadow-inner shadow-black/10">
+            <Circle className={`h-2.5 w-2.5 fill-current ${isConnected ? "text-emerald-400" : "text-[#8f9b9b]"}`} />
+            {isConnecting ? "正在连接" : isConnected ? "在线" : "未连接"}
+          </div>
         </CardHeader>
-        <CardContent className="space-y-4">
+        <CardContent className="space-y-4 p-4 sm:px-8 sm:pb-6 sm:pt-5">
           {error && (
             <Alert variant="destructive">
               <AlertCircle className="h-4 w-4" />
@@ -1679,52 +2524,58 @@ export default function Home() {
             </Alert>
           )}
 
-          <div className="relative aspect-video bg-black rounded-lg overflow-hidden">
+          <div className="mx-auto aspect-square w-full max-w-[760px] rounded-[30px] border border-[#e2d0a2]/65 bg-[linear-gradient(135deg,#eee5cf_0%,#bca878_50%,#eee5cf_100%)] p-[9px] shadow-[0_24px_65px_rgba(5,12,14,0.42)]">
+            <div className="relative h-full w-full overflow-hidden rounded-[22px] border border-[#241f17]/35 bg-[#0b1516]">
             {videoStarted ? (
-              <img
-                src="/placeholder.svg"
-                alt="虚拟人"
+              <canvas
+                ref={canvasRef}
+                aria-label="虚拟人"
                 className="w-full h-full object-contain"
-                ref={imageRef}
               />
             ) : (
-              <div className="w-full h-full flex items-center justify-center text-white">
-                {isConnected ? "等待图像..." : "未连接"}
+              <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-[#c5d0cb]">
+                <Radio className="h-7 w-7 text-[#d6c49d]/70" />
+                <p>{isConnected ? "正在等待图像流…" : "等待连接虚拟人服务"}</p>
               </div>
             )}
 
             {!isConnected && !isConnecting && (
-              <div className="absolute inset-0 flex items-center justify-center bg-black/50 text-white">
-                <p>点击下方按钮建立连接</p>
+              <div className="absolute inset-0 flex items-center justify-center bg-black/60 p-6 text-center text-white">
+                <p>建立连接后，苏轼将在这里出现</p>
               </div>
             )}
 
             {isConnecting && (
-              <div className="absolute inset-0 flex items-center justify-center bg-black/50 text-white">
-                <Loader2 className="h-8 w-8 animate-spin mr-2" />
-                <p>正在连接...</p>
+              <div className="absolute inset-0 flex items-center justify-center bg-black/60 text-white">
+                <Loader2 className="mr-2 h-7 w-7 animate-spin text-[#d6c49d]" />
+                <p>正在连接服务…</p>
               </div>
             )}
 
             {isConnected && subtitle && (
-              <div className="absolute bottom-0 left-0 right-0 p-4 bg-black/70 text-white text-center">
+              <div className="absolute bottom-0 left-0 right-0 bg-black/65 p-4 text-center font-serif text-lg text-[#f3ecd9] backdrop-blur-sm">
                 <p>{subtitle}</p>
               </div>
             )}
+            </div>
           </div>
 
-          {showVisualizer && audioData && (
-            <div className="bg-black rounded-lg p-2 h-32">
-              <AudioVisualizer audioData={audioData} />
+          {showVisualizer && (
+            <div className="mx-auto h-40 w-full max-w-[760px] rounded-2xl border border-[#d6c49d]/30 bg-[#102127]/85 p-3 shadow-xl shadow-black/20">
+              <div className="mb-2 flex items-center justify-between text-xs text-[#b9c9c3]">
+                <span className="tracking-[0.12em] text-[#ead7a8]">输出音频波形</span>
+                <span>{audioData ? `最新 PCM：${audioData.length.toLocaleString()} samples` : "等待后端音频"}</span>
+              </div>
+              <AudioVisualizer audioData={audioData || new Float32Array(0)} />
             </div>
           )}
 
-          <div className="w-full flex gap-2">
+          <div className="mx-auto flex w-full max-w-[760px] flex-wrap gap-2 rounded-[18px] border border-[#d6c49d]/25 bg-[#0b1b20]/92 p-2.5 shadow-[0_18px_40px_rgba(4,10,12,0.28)] backdrop-blur-xl sm:flex-nowrap">
             <Button
               onClick={handleConnect}
               disabled={isConnecting}
               variant={isConnected ? "destructive" : "default"}
-              className="flex-1"
+              className={`h-11 flex-1 rounded-xl border font-medium ${isConnected ? "border-[#a7524c]/55 bg-[#622f2f] text-[#fff0e7] hover:bg-[#763936]" : "border-[#d7bd7c]/55 bg-[#2e3c35] text-[#f3e7c7] hover:bg-[#3a5044]"}`}
             >
               {isConnecting ? (
                 <>
@@ -1740,7 +2591,7 @@ export default function Home() {
 
             <Button
               variant={isRecording ? "destructive" : "default"}
-              className="flex-1"
+              className="h-11 flex-[2] rounded-xl border border-[#7eafa1]/35 bg-[#2d7669] font-medium text-[#f4f6ee] shadow-[inset_0_1px_0_rgba(255,255,255,0.16)] hover:bg-[#398979]"
               onClick={isRecording ? stopRecording : startRecording}
               disabled={!isConnected || isConnecting}
             >
@@ -1748,39 +2599,39 @@ export default function Home() {
               {isRecording ? "停止录音" : "开始录音"}
             </Button>
 
-            <Button variant="outline" onClick={toggleMute} disabled={!isConnected || isConnecting}>
+            <Button variant="outline" onClick={toggleMute} disabled={!isConnected || isConnecting} className="h-11 rounded-xl border-[#d6c49d]/20 bg-[#e7ddc6]/[0.06] px-4 text-[#e7e4d9] hover:bg-[#e7ddc6]/[0.14] hover:text-[#fff8e5]">
               {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
             </Button>
 
-            <Button variant={isTestMode ? "secondary" : "outline"} onClick={toggleTestMode} className="flex-1">
+            <Button variant={isTestMode ? "secondary" : "outline"} onClick={toggleTestMode} className="hidden h-12 rounded-xl border-white/15 bg-white/5 text-[#c5d0cb] hover:bg-white/10 hover:text-white">
               {isTestMode ? "关闭测试" : "开启测试"}
             </Button>
 
-            <Button variant={showVisualizer ? "secondary" : "outline"} onClick={toggleVisualizer}>
+            <Button variant={showVisualizer ? "secondary" : "outline"} onClick={toggleVisualizer} className="h-11 rounded-xl border-[#d6c49d]/20 bg-[#e7ddc6]/[0.06] px-4 text-[#c5d0cb] hover:bg-[#e7ddc6]/[0.14] hover:text-[#fff8e5]">
               <BarChart className="h-4 w-4" />
+              <span className="ml-2">{showVisualizer ? "隐藏波形" : "显示波形"}</span>
             </Button>
           </div>
 
-          <div className="flex justify-center gap-2">
-            <Button variant="outline" size="sm" onClick={toggleAudioPlaybackMethod}>
+          <div className="hidden flex flex-wrap justify-center gap-2">
+            <Button variant="outline" size="sm" onClick={toggleAudioPlaybackMethod} className="border-white/10 bg-white/5 text-[#c5d0cb] hover:bg-white/10 hover:text-white">
               切换音频播放方式 ({audioPlaybackMethod === "element" ? "Audio元素" : "WebAudio API"})
             </Button>
 
-            <Button variant={skipSilentAudio ? "secondary" : "outline"} size="sm" onClick={toggleSkipSilentAudio}>
+            <Button variant={skipSilentAudio ? "secondary" : "outline"} size="sm" onClick={toggleSkipSilentAudio} className="border-white/10 bg-white/5 text-[#c5d0cb] hover:bg-white/10 hover:text-white">
               {skipSilentAudio ? "禁用静音跳过" : "启用静音跳过"}
             </Button>
           </div>
 
           {/* 在状态显示文本中添加麦克风权限状态 */}
           {/* 修改现有的状态文本行 */}
-          <div className="text-xs text-muted-foreground text-center">
+          <div className="mx-auto max-w-[760px] rounded-xl border border-[#d6c49d]/15 bg-[#102127]/45 px-4 py-2.5 text-center text-xs leading-5 text-[#b7c1b8]">
             状态: {isConnected ? "已连接" : "未连接"}
             {isRecording ? " | 录音中" : ""}
             {isAudioPlaying ? " | 正在播放" : ""}
             {isMuted ? " | 已静音" : ""}
             {isTestMode ? " | 测试模式" : ""}
             {showVisualizer ? " | 音频可视化" : ""}
-            {framesQueue.current.length > 0 ? ` | 帧队列: ${framesQueue.current.length}` : ""}
             {videoStarted ? " | 视频已开始" : ""}
             {skipSilentAudio
               ? ` | 静音跳过: ${skippedSilentVideos.current}个视频/${skippedSilentFrames.current}帧`
@@ -1796,15 +2647,6 @@ export default function Home() {
             }`}
           </div>
 
-          <SettingsDialog
-            serverUrl={serverUrl}
-            setServerUrl={setServerUrl}
-            token={token}
-            setToken={setToken}
-            isConnected={isConnected}
-            config={modelConfig}
-            setConfig={setModelConfig}
-          />
         </CardContent>
       </Card>
     </main>

@@ -35,8 +35,16 @@ def inference(data_queue, result_queue):
         turn_id = data.get('turn_id', tts_id)
         segment_id = data.get('segment_id', f"{turn_id}:{sentence_id}")
         chunk_index = data.get('chunk_index', sentence_id)
-        if sentence_id == 0 and data_queue.qsize() > 0:
-            continue
+        audio_pts_samples = data.get('audio_pts_samples')
+        sample_rate = int(data.get('sample_rate', 16000))
+        # Idle requests must not be skipped just because speech arrived after
+        # them.  The Wav2Lip reference-video sequence is one continuous
+        # timeline; skipping an accepted idle request creates a motion-phase
+        # jump at the idle-to-speech boundary.
+        is_idle = (
+            data.get("is_idle") is True or
+            (isinstance(segment_id, str) and segment_id.startswith("idle:"))
+        )
         # print(f"开始处理 TTS ID {tts_id}, 音频路径: {audio_path}")
 
         # 初始化状态跟踪
@@ -44,6 +52,8 @@ def inference(data_queue, result_queue):
         frame_index = 0
         request_start = time.time()
         first_frame_time = None
+        result_put_wait_ms = 0.0
+        result_put_wait_events = 0
         try:
             with session.get(
                 STREAM_URL,
@@ -68,7 +78,12 @@ def inference(data_queue, result_queue):
                                 f"latency_ms={(first_frame_time - request_start) * 1000:.1f}",
                                 flush=True,
                             )
-                        result_queue.put({
+                        video_pts_samples = None
+                        if audio_pts_samples is not None:
+                            video_pts_samples = int(audio_pts_samples) + int(
+                                round(frame_index * sample_rate / 25.0)
+                            )
+                        result_item = {
                             "tts_id": tts_id,
                             "turn_id": turn_id,
                             "segment_id": segment_id,
@@ -76,9 +91,19 @@ def inference(data_queue, result_queue):
                             "chunk_index": chunk_index,
                             "frame_index": frame_index,
                             "is_first_frame": frame_index == 0,
+                            "is_idle": is_idle,
                             "img": response_data.get('img', ''),
                             "wavs": response_data.get('wavs') if first_chunk else None,
-                        })
+                            "audio_pts_samples": audio_pts_samples,
+                            "video_pts_samples": video_pts_samples,
+                            "sample_rate": sample_rate,
+                        }
+                        put_started = time.monotonic()
+                        result_queue.put(result_item)
+                        put_wait = (time.monotonic() - put_started) * 1000.0
+                        result_put_wait_ms += put_wait
+                        if put_wait >= 20.0:
+                            result_put_wait_events += 1
                         first_chunk = False
                         frame_index += 1
                     except json.JSONDecodeError as e:
@@ -93,7 +118,9 @@ def inference(data_queue, result_queue):
         finally:
             print(
                 f"[video_segment_done] segment={segment_id} frames={frame_index} "
-                f"elapsed_ms={(time.time() - request_start) * 1000:.1f}",
+                f"elapsed_ms={(time.time() - request_start) * 1000:.1f} "
+                f"result_put_wait_ms={result_put_wait_ms:.1f} "
+                f"result_put_wait_events={result_put_wait_events}",
                 flush=True,
             )
         # Keep the session alive for the next 200 ms chunk.

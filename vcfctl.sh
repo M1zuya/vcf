@@ -3,7 +3,7 @@ set -u
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FRONTEND_DIR="$ROOT_DIR/frontend"
-PYTHON_BIN="${PYTHON_BIN:-/home/houkunchi/miniconda3/envs/vh3/bin/python}"
+PYTHON_BIN="${PYTHON_BIN:-/home/houkunchi/miniconda3/envs/tts/bin/python}"
 OLLAMA_BIN="${OLLAMA_BIN:-/home/houkunchi/bin/ollama}"
 
 MANAGE_OLLAMA="${MANAGE_OLLAMA:-0}"
@@ -12,8 +12,21 @@ BACKEND_AUDIO_PORT="${BACKEND_AUDIO_PORT:-14001}"
 BACKEND_VIDEO_PORT="${BACKEND_VIDEO_PORT:-14002}"
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 WAV2LIP_PORT="${WAV2LIP_PORT:-6596}"
-BACKEND_GPU="${BACKEND_GPU:-4}"
+# The backend uses two independent CUDA workers: Fish TTS on physical GPU 4
+# and ASR on physical GPU 5.  Expose only those two devices to the backend;
+# inside that process they are cuda:0 and cuda:1 respectively.
+BACKEND_GPU="${BACKEND_GPU:-4,5}"
 WAV2LIP_GPU="${WAV2LIP_GPU:-6}"
+# Wav2Lip is launched with only WAV2LIP_GPU visible, so its process-local
+# device index must be cuda:0 even though that resolves to physical GPU 6.
+WAV2LIP_DEVICE="${WAV2LIP_DEVICE:-cuda:0}"
+# Production uses independent pools: every top-level MP4 in the silent folder
+# is eligible for silence and every top-level MP4 in the talking folder is
+# eligible for speech.  Set this to 0 only for a single-clip A/B test.
+VCF_REFERENCE_VIDEO_POOL="${VCF_REFERENCE_VIDEO_POOL:-1}"
+# Explicit paths are kept for that optional single-clip test mode.
+WAV2LIP_SILENT_VIDEO_PATH="${VCF_SILENT_VIDEO_PATH:-$ROOT_DIR/wav2lip384x384/reference videos/4.mp4}"
+WAV2LIP_TALK_VIDEO_PATH="${VCF_TALK_VIDEO_PATH:-$ROOT_DIR/wav2lip384x384/reference videos talk/4.mp4}"
 
 OLLAMA_PID="$ROOT_DIR/codex_new_ollama_11435.pid"
 BACKEND_PID="$ROOT_DIR/codex_new_backend.pid"
@@ -85,6 +98,12 @@ start_wav2lip() {
   nohup env \
     CUDA_DEVICE_ORDER=PCI_BUS_ID \
     CUDA_VISIBLE_DEVICES="$WAV2LIP_GPU" \
+    WAV2LIP_DEVICE="$WAV2LIP_DEVICE" \
+    VCF_REFERENCE_VIDEO_POOL="$VCF_REFERENCE_VIDEO_POOL" \
+    VCF_SILENT_VIDEO_PATH="$WAV2LIP_SILENT_VIDEO_PATH" \
+    VCF_TALK_VIDEO_PATH="$WAV2LIP_TALK_VIDEO_PATH" \
+    VCF_RESIZE_FACTOR="${VCF_RESIZE_FACTOR:-1.5}" \
+    VCF_JPEG_QUALITY="${VCF_JPEG_QUALITY:-88}" \
     "$PYTHON_BIN" wav2lip384x384/inference_server_v6.py \
     > "$WAV2LIP_LOG" 2>&1 < /dev/null &
   echo $! > "$WAV2LIP_PID"
@@ -112,7 +131,21 @@ start_backend() {
     CUDA_VISIBLE_DEVICES="$BACKEND_GPU" \
     SKIP_BACKEND_WARMUP="${SKIP_BACKEND_WARMUP:-1}" \
     TTS_DEVICE="${TTS_DEVICE:-cuda:0}" \
-    ASR_DEVICE="${ASR_DEVICE:-cuda:0}" \
+    ASR_DEVICE="${ASR_DEVICE:-cuda:1}" \
+    VCF_FRONTEND_VIDEO_HIGH_WATER_FRAMES="${VCF_FRONTEND_VIDEO_HIGH_WATER_FRAMES:-30}" \
+    VCF_VIDEO_PACE_FRAME_INTERVAL_SEC="${VCF_VIDEO_PACE_FRAME_INTERVAL_SEC:-0.04}" \
+    VCF_VIDEO_PREFILL_FRAMES="${VCF_VIDEO_PREFILL_FRAMES:-8}" \
+    VCF_VIDEO_LOW_WATER_FRAMES="${VCF_VIDEO_LOW_WATER_FRAMES:-4}" \
+    VCF_VIDEO_RESULT_QUEUE_FRAMES="${VCF_VIDEO_RESULT_QUEUE_FRAMES:-96}" \
+    VCF_VIDEO_SEGMENT_RESERVE_FRAMES="${VCF_VIDEO_SEGMENT_RESERVE_FRAMES:-40}" \
+    VCF_VIDEO_RESULT_SAFETY_FRAMES="${VCF_VIDEO_RESULT_SAFETY_FRAMES:-8}" \
+    VCF_VIDEO_DATA_QUEUE_SEGMENTS="${VCF_VIDEO_DATA_QUEUE_SEGMENTS:-4}" \
+    VCF_VIDEO_DATA_PREFETCH="${VCF_VIDEO_DATA_PREFETCH:-1}" \
+    VCF_IDLE_AUDIO_SEC="${VCF_IDLE_AUDIO_SEC:-0.16}" \
+    VCF_IDLE_TOTAL_LEAD_FRAMES="${VCF_IDLE_TOTAL_LEAD_FRAMES:-14}" \
+    VCF_IDLE_PRODUCTION_INTERVAL_SEC="${VCF_IDLE_PRODUCTION_INTERVAL_SEC:-0.16}" \
+    VCF_IDLE_TELEMETRY_SAFETY_FRAMES="${VCF_IDLE_TELEMETRY_SAFETY_FRAMES:-2}" \
+    VCF_IDLE_RESULT_HIGH_WATER_FRAMES="${VCF_IDLE_RESULT_HIGH_WATER_FRAMES:-1}" \
     IDLE_VIDEO_PATH="${IDLE_VIDEO_PATH:-$ROOT_DIR/wav2lip384x384/reference videos/4.mp4}" \
     "$PYTHON_BIN" test_main.py > "$BACKEND_LOG" 2>&1 < /dev/null &
   echo $! > "$BACKEND_PID"
@@ -243,7 +276,7 @@ start_all() {
   start_frontend || exit 1
   status
   echo
-  echo "Ready: http://10.82.1.240:${FRONTEND_PORT}"
+  echo "Ready: http://${READY_HOST:-$(hostname -I | awk '{print $1}')}:${FRONTEND_PORT}"
 }
 
 case "${1:-start}" in
