@@ -3,7 +3,7 @@
 import { useState, useRef, useEffect } from "react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import { AlertCircle, BarChart, Circle, Loader2, Mic, MicOff, Radio, Volume2, VolumeX } from "lucide-react"
+import { AlertCircle, BarChart, Circle, Loader2, LockKeyhole, Mic, MicOff, Radio, Sparkles, Volume2, VolumeX } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { useToast } from "@/components/ui/use-toast"
 import { AudioVisualizer } from "@/components/audio-visualizer"
@@ -233,15 +233,33 @@ interface PendingAudioPacket {
   meta?: MediaMeta
 }
 
+interface CharacterCardData {
+  id: string
+  name: string
+  title: string
+  description: string
+  greeting: string
+  ready: boolean
+}
+
+const FALLBACK_CHARACTERS: CharacterCardData[] = [
+  { id: "su_shi", name: "苏轼", title: "东坡居士", description: "默认生产角色", greeting: "且坐，听我慢慢说来。", ready: true },
+  { id: "li_bai", name: "李白", title: "诗仙李白", description: "角色包待填充", greeting: "", ready: false },
+  { id: "li_qingzhao", name: "李清照", title: "易安居士", description: "角色包待填充", greeting: "", ready: false },
+]
+
 export default function Home() {
   const [isConnected, setIsConnected] = useState(false)
   const [isConnecting, setIsConnecting] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // Local Codex automatic forwarding for 14001/14002 can retain a dead
-  // listener after a remote reconnect.  The UI uses two dedicated local
-  // tunnels instead; page delivery remains on localhost:3000.
-  const [serverUrl, setServerUrl] = useState("ws://localhost:3001")
+  // The browser connects to the actual deployed API ports.  Do not point at
+  // localhost:3001: that is the viewer's computer when this page is opened
+  // from another device, not the server that runs the character service.
+  const [serverUrl, setServerUrl] = useState("ws://10.82.1.239:14001")
   const [token, setToken] = useState("user-token")
+  const [characters, setCharacters] = useState<CharacterCardData[]>(FALLBACK_CHARACTERS)
+  const [characterId, setCharacterId] = useState("su_shi")
+  const [isSwitchingCharacter, setIsSwitchingCharacter] = useState(false)
   const [isRecording, setIsRecording] = useState(false)
   const [isMuted, setIsMuted] = useState(false)
   const [subtitle, setSubtitle] = useState("")
@@ -250,6 +268,7 @@ export default function Home() {
   const [audioData, setAudioData] = useState<Float32Array | null>(null)
   const [frameInterval, setFrameInterval] = useState<number | null>(null)
   const { toast } = useToast()
+  const activeCharacter = characters.find((item) => item.id === characterId) || characters[0]
 
   // Refs
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -305,6 +324,11 @@ export default function Home() {
   // rather than pairing audio with a video first-frame packet.
   const directAudioBySegment = useRef<Map<string, PendingAudioPacket>>(new Map())
   const scheduledDirectAudio = useRef<Set<string>>(new Set())
+  // The backend increments tts_id for every user recording.  Keep the last
+  // accepted id locally so packets from an interrupted reply can never revive
+  // its already-stopped audio/video timeline.
+  const latestMediaTurnId = useRef<number>(-1)
+  const suppressSpeechThroughTurnId = useRef<number>(-1)
   const turnPlaybackOrigin = useRef<Map<string, number>>(new Map())
   // Client-side samples used to learn how much time the next turn needs for
   // its first eight decoded video frames.  They are deliberately local: no
@@ -809,6 +833,25 @@ export default function Home() {
     return meta?.turn_id === undefined ? undefined : String(meta.turn_id)
   }
 
+  const mediaTurnIdFromMeta = (meta?: MediaMeta): number | undefined => {
+    const raw = meta?.turn_id ?? meta?.tts_id
+    const value = typeof raw === "number" ? raw : Number(raw)
+    return Number.isFinite(value) ? value : undefined
+  }
+
+  const rememberMediaTurn = (meta?: MediaMeta) => {
+    const turnId = mediaTurnIdFromMeta(meta)
+    if (turnId !== undefined) {
+      latestMediaTurnId.current = Math.max(latestMediaTurnId.current, turnId)
+    }
+    return turnId
+  }
+
+  const isSuppressedSpeechTurn = (meta?: MediaMeta) => {
+    const turnId = rememberMediaTurn(meta)
+    return turnId !== undefined && turnId <= suppressSpeechThroughTurnId.current
+  }
+
   // Diagnostics only. Browser console history may be lost when its tab is
   // handed back to the user, so persist the few playback-failure signals in
   // the colocated Next.js server log as well. This never controls media flow.
@@ -1232,7 +1275,7 @@ export default function Home() {
     if (canvas && context) context.clearRect(0, 0, canvas.width, canvas.height)
   }
 
-  const resetVideoFrameBuffers = () => {
+  const resetVideoFrameBuffers = (clearCanvasAfter = true) => {
     frameDecodeGeneration.current += 1
     framesQueue.current.forEach(releaseFrame)
     framesQueue.current = []
@@ -1256,7 +1299,7 @@ export default function Home() {
     playbackPrimed.current = false
     speechLowWaterActive.current = false
     idleLowWaterReported.current = false
-    clearCanvas()
+    if (clearCanvasAfter) clearCanvas()
   }
 
   const enqueueFrame = (frame: FrameData) => {
@@ -1640,12 +1683,54 @@ export default function Home() {
     checkMicrophonePermission()
   }, [])
 
-  // Use the host that served the page. A hard-coded localhost websocket points
-  // at the viewer's PC when the UI is opened through the server IP.
+  // Use the host that served the page and the deployed audio/API port.
   useEffect(() => {
     const wsScheme = window.location.protocol === "https:" ? "wss" : "ws"
-    setServerUrl(`${wsScheme}://${window.location.hostname}:3001`)
+    setServerUrl(`${wsScheme}://${window.location.hostname}:14001`)
   }, [])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const apiUrl = serverUrl.replace(/^ws/, "http")
+    fetch(`${apiUrl}/characters`, { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("character registry unavailable")
+        const payload = await response.json()
+        if (Array.isArray(payload.characters)) setCharacters(payload.characters)
+      })
+      .catch(() => {
+        // Keep the Su Shi fallback usable while an older backend is restarting.
+      })
+    return () => controller.abort()
+  }, [serverUrl])
+
+  const selectCharacter = async (next: CharacterCardData) => {
+    if (next.id === characterId || isSwitchingCharacter) return
+    if (!next.ready) {
+      toast({ title: `${next.name}角色包尚未就绪`, description: "请补齐资产并在 manifest.json 中启用。" })
+      return
+    }
+    setIsSwitchingCharacter(true)
+    try {
+      if (isConnected || isConnecting) disconnectSockets()
+      const apiUrl = serverUrl.replace(/^ws/, "http")
+      const response = await fetch(`${apiUrl}/characters/select`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token, character_id: next.id }),
+      })
+      if (!response.ok) throw new Error((await response.json()).detail || "角色切换失败")
+      setCharacterId(next.id)
+      resetVideoFrameBuffers()
+      setVideoStarted(false)
+      setSubtitle("")
+      toast({ title: `已选择${next.name}`, description: "建立连接后将以该角色开始新会话。" })
+    } catch (switchError) {
+      toast({ title: "角色切换失败", description: String(switchError), variant: "destructive" })
+    } finally {
+      setIsSwitchingCharacter(false)
+    }
+  }
 
   // // 处理页面可见性变化 - 防止后台标签页音频暂停
   // useEffect(() => {
@@ -1709,7 +1794,7 @@ export default function Home() {
         console.log("Audio WebSocket connected")
 
         // Connect to video WebSocket after audio is connected
-        const mediaServerUrl = serverUrl.replace(":3001", ":3002")
+        const mediaServerUrl = serverUrl.replace(/:\d+$/, ":14002")
         const videoSocket = new WebSocket(`${mediaServerUrl}/video/${token}`)
         videoSocket.binaryType = "arraybuffer"
         videoSocketRef.current = videoSocket
@@ -1955,6 +2040,63 @@ export default function Home() {
     setIsAudioPlaying(false)
   }
 
+  // Retire one reply without reconnecting either WebSocket.  Closing sockets
+  // here used to restart video priming and was the source of the visible
+  // freeze at the beginning of the second recorded question.
+  const interruptCurrentReplyForUserInput = () => {
+    suppressSpeechThroughTurnId.current = Math.max(
+      suppressSpeechThroughTurnId.current,
+      latestMediaTurnId.current,
+    )
+
+    if (currentAudio.current) {
+      currentAudio.current.pause()
+      currentAudio.current.src = ""
+      currentAudio.current = null
+    }
+    if (audioSourceNode.current) {
+      try { audioSourceNode.current.stop() } catch { /* already stopped */ }
+      audioSourceNode.current = null
+    }
+    // Closing the context stops every future AudioBufferSourceNode too, not
+    // just the newest node tracked above.
+    if (audioPlaybackContext.current && audioPlaybackContext.current.state !== "closed") {
+      void audioPlaybackContext.current.close()
+    }
+    audioPlaybackContext.current = null
+    audioGainNode.current = null
+    scheduledEndTime.current = 0
+    setIsAudioPlaying(false)
+
+    pendingAudio.current = null
+    pendingAudioBySegment.current.clear()
+    directAudioBySegment.current.clear()
+    scheduledDirectAudio.current.clear()
+    turnPlaybackOrigin.current.clear()
+    turnAudioArrivedAtMs.current.clear()
+    turnVideoReadyAtMs.current.clear()
+    turnVideoGateReady.current.clear()
+    turnSpeechStartDelaySec.current.clear()
+    directTurnNextPtsSamples.current.clear()
+    directTurnBlockedPts.current.clear()
+    directTurnGateWaitReported.current.clear()
+    directTurnHorizonWaitReported.current.clear()
+    segmentPlaybackStart.current.clear()
+    playedAudioIds.current.clear()
+    currentAudioId.current = null
+    videoMessageChain.current = Promise.resolve()
+
+    // Keep the last painted avatar frame on canvas while fresh idle frames
+    // arrive.  This removes the black-screen/12-frame-prime gap on barge-in.
+    resetVideoFrameBuffers(false)
+    playbackPrimed.current = true
+    lastFrameTime.current = performance.now() - FRAME_TIME
+    setVideoStarted(true)
+    console.info("[reply-interrupt] local media timeline retired", {
+      suppressThrough: suppressSpeechThroughTurnId.current,
+    })
+  }
+
   // 在disconnectSockets函数后添加以下函数
 
   // 检查麦克风权限状态
@@ -2053,6 +2195,10 @@ export default function Home() {
     const messageType = data[0] // 第一个字节是类型
 
     if (messageType === 0x21) {
+      if (isSuppressedSpeechTurn(meta)) {
+        console.debug("[reply-interrupt] drop stale direct audio", meta?.turn_id ?? meta?.tts_id)
+        return
+      }
       // Direct TTS audio: it intentionally does not wait for Wav2Lip.  The
       // first eight decoded video frames of a turn gate only the initial start; every
       // later audio segment is scheduled by its own media PTS.
@@ -2127,6 +2273,14 @@ export default function Home() {
         const imgBlob = new Blob([imgData], { type: "image/jpeg" })
         const imgUrl = URL.createObjectURL(imgBlob)
         const isIdleFrame = meta?.is_idle === true || segmentKey?.startsWith("idle:") === true
+        // Idle is always allowed through: it is the visual resting state after
+        // a stop command.  Only stale talking frames are unsafe to display.
+        if (!isIdleFrame && isSuppressedSpeechTurn(meta)) {
+          URL.revokeObjectURL(imgUrl)
+          console.debug("[reply-interrupt] drop stale talking frame", meta?.turn_id ?? meta?.tts_id)
+          return
+        }
+        rememberMediaTurn(meta)
         // A frame without audio is still a valid video frame. Idle frames are
         // intentionally audio-free to keep the mouth still, so the image view
         // must mount as soon as the first image packet arrives.
@@ -2444,6 +2598,10 @@ export default function Home() {
 
     // 发送WAV格式数据到服务器
     if (audioSocketRef.current?.readyState === WebSocket.OPEN && !isMuted) {
+      // Stop local scheduled output at the same instant the new recording is
+      // submitted. The server performs the matching tts_id cancellation before
+      // ASR, so the next turn cannot be mixed with this old one.
+      interruptCurrentReplyForUserInput()
       audioSocketRef.current.send(wavBuffer)
       console.log("录音已发送")
       toast({ title: "录音已发送", description: "正在等待回复..." })
@@ -2480,9 +2638,52 @@ export default function Home() {
     }
   }, [])
 
+  const desktopCharacterGallery = (
+    <aside aria-label="选择角色" className="hidden w-[168px] overflow-hidden rounded-[20px] border border-[#d6c49d]/30 bg-[#102127]/78 text-[#edf2ed] shadow-[0_28px_70px_rgba(5,12,14,0.32)] backdrop-blur-md xl:absolute xl:left-0 xl:top-10 xl:block">
+      <div className="border-b border-[#d6c49d]/20 bg-[linear-gradient(135deg,rgba(226,198,125,0.16),rgba(16,33,39,0.12))] px-4 py-4">
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-8 w-8 items-center justify-center rounded-full border border-[#e8cb83]/45 bg-[#d8b668]/10 text-[#ebd69c]">
+            <Sparkles className="h-4 w-4" />
+          </span>
+          <div>
+            <h2 className="font-serif text-sm tracking-[0.2em] text-[#f0d995]">人物馆</h2>
+            <p className="mt-0.5 text-[10px] text-[#aebbb2]">选择一位人物</p>
+          </div>
+        </div>
+      </div>
+      <div className="space-y-2 p-2.5">
+        {characters.map((item, index) => {
+          const selected = item.id === characterId
+          const tint = index === 0 ? "from-[#4a5139] to-[#172e2e]" : index === 1 ? "from-[#3b3a4f] to-[#17242c]" : "from-[#4a3841] to-[#202b30]"
+          return (
+            <button
+              key={item.id}
+              type="button"
+              aria-pressed={selected}
+              disabled={!item.ready || isSwitchingCharacter}
+              onClick={() => void selectCharacter(item)}
+              className={`group relative min-h-[78px] w-full overflow-hidden rounded-xl border px-3 py-2.5 text-left transition-all duration-200 ${selected ? "border-[#efd58d] bg-[#293e36] shadow-[0_0_0_1px_rgba(239,213,141,0.22),0_8px_20px_rgba(0,0,0,0.16)]" : "border-[#d6c49d]/18 bg-[#0b1b20]/70"} ${item.ready ? "hover:-translate-y-0.5 hover:border-[#e5c980]/60 hover:bg-[#193137]" : "cursor-not-allowed opacity-55"}`}
+            >
+              <span className={`absolute inset-y-0 left-0 w-1 bg-gradient-to-b ${tint} opacity-90`} />
+              <span className="relative flex items-center gap-2.5 pl-1">
+                <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border font-serif text-base ${selected ? "border-[#f0d995]/65 bg-[#e8cb83]/15 text-[#ffe8aa]" : "border-white/15 bg-black/10 text-[#e4ddc8]"}`}>{item.name.slice(0, 1)}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-serif text-[15px] tracking-[0.08em] text-[#f2e6c5]">{item.name}</span>
+                  <span className="mt-0.5 block truncate text-[10px] text-[#aebbb2]">{item.title}</span>
+                </span>
+                {!item.ready && <LockKeyhole className="h-3 w-3 shrink-0 text-[#b1b9b3]" />}
+              </span>
+            </button>
+          )
+        })}
+      </div>
+      <p className="border-t border-[#d6c49d]/15 px-3.5 py-3 text-[10px] leading-4 text-[#91a099]">切换人物会结束当前会话，并清空旧音视频。</p>
+    </aside>
+  )
+
   return (
     <main
-      className="min-h-screen bg-[#172028] p-4 text-[#edf2ed] sm:p-7 lg:p-10"
+      className="relative min-h-screen bg-[#172028] p-4 text-[#edf2ed] sm:p-7 lg:p-10"
       style={{
         backgroundImage:
           "linear-gradient(118deg, rgba(13, 27, 28, 0.48) 0%, rgba(31, 44, 38, 0.24) 48%, rgba(20, 30, 29, 0.42) 100%), url('/images/su-shi-landscape.png')",
@@ -2491,11 +2692,13 @@ export default function Home() {
         backgroundAttachment: "fixed",
       }}
     >
-      <Card className="mx-auto w-full max-w-[1040px] overflow-hidden border-[#d6c49d]/35 bg-[#102127]/68 text-[#edf2ed] shadow-[0_32px_100px_rgba(5,12,14,0.38)] backdrop-blur-sm">
+      <div className="w-full">
+      {desktopCharacterGallery}
+      <Card className="mx-auto w-full max-w-[920px] overflow-hidden border-[#d6c49d]/35 bg-[#102127]/68 text-[#edf2ed] shadow-[0_32px_100px_rgba(5,12,14,0.38)] backdrop-blur-sm">
         <CardHeader className="relative flex-row items-center justify-between border-b border-[#d6c49d]/25 bg-[#102127]/45 px-5 py-5 sm:px-8">
           <div className="relative pl-4">
             <span className="absolute bottom-1 left-0 top-1 w-px bg-[#d6b66d]" />
-            <CardTitle className="font-serif text-xl tracking-[0.24em] text-[#ebd69c] sm:text-2xl">苏轼</CardTitle>
+            <CardTitle className="font-serif text-xl tracking-[0.24em] text-[#ebd69c] sm:text-2xl">{activeCharacter?.name || "苏轼"}</CardTitle>
           </div>
           <div className="flex items-center gap-2 rounded-full border border-[#d6c49d]/20 bg-[#16312e]/65 px-3 py-1.5 text-xs text-[#d5ddd4] shadow-inner shadow-black/10">
             <Circle className={`h-2.5 w-2.5 fill-current ${isConnected ? "text-emerald-400" : "text-[#8f9b9b]"}`} />
@@ -2509,6 +2712,53 @@ export default function Home() {
               <AlertDescription>{error}</AlertDescription>
             </Alert>
           )}
+
+          <div>
+            <aside aria-label="选择角色" className="overflow-hidden rounded-[18px] border border-[#d6c49d]/25 bg-[#0b1b20]/70 shadow-[0_18px_45px_rgba(4,10,12,0.18)] xl:hidden">
+              <div className="border-b border-[#d6c49d]/15 bg-[linear-gradient(90deg,rgba(226,198,125,0.13),rgba(16,33,39,0.12))] px-3.5 py-3">
+                <div className="flex items-center gap-2">
+                  <span className="flex h-7 w-7 items-center justify-center rounded-full border border-[#e8cb83]/45 bg-[#d8b668]/10 text-[#ebd69c]">
+                    <Sparkles className="h-3.5 w-3.5" />
+                  </span>
+                  <div>
+                    <h2 className="font-serif text-sm tracking-[0.18em] text-[#f0d995]">人物馆</h2>
+                    <p className="mt-0.5 text-[10px] text-[#9eaca4]">切换会开启新会话</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid gap-2 p-2.5 sm:grid-cols-3 lg:grid-cols-1">
+                {characters.map((item, index) => {
+                  const selected = item.id === characterId
+                  const tint = index === 0 ? "from-[#4a5139] to-[#172e2e]" : index === 1 ? "from-[#3b3a4f] to-[#17242c]" : "from-[#4a3841] to-[#202b30]"
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-pressed={selected}
+                      disabled={!item.ready || isSwitchingCharacter}
+                      onClick={() => void selectCharacter(item)}
+                      className={`group relative min-h-[76px] overflow-hidden rounded-xl border px-3 py-2.5 text-left transition-all duration-200 ${selected ? "border-[#efd58d] bg-[#293e36] shadow-[0_0_0_1px_rgba(239,213,141,0.2),0_8px_20px_rgba(0,0,0,0.16)]" : "border-[#d6c49d]/18 bg-[#102127]/75"} ${item.ready ? "hover:-translate-y-0.5 hover:border-[#e5c980]/60 hover:bg-[#193137]" : "cursor-not-allowed opacity-55"}`}
+                    >
+                      <div className={`absolute inset-y-0 left-0 w-1 bg-gradient-to-b ${tint} opacity-90`} />
+                      <div className="relative flex items-center gap-2.5 pl-1">
+                        <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border font-serif text-base ${selected ? "border-[#f0d995]/65 bg-[#e8cb83]/15 text-[#ffe8aa]" : "border-white/15 bg-black/10 text-[#e4ddc8]"}`}>{item.name.slice(0, 1)}</span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate font-serif text-[15px] tracking-[0.08em] text-[#f2e6c5]">{item.name}</span>
+                          <span className="mt-0.5 block truncate text-[10px] text-[#aebbb2]">{item.title}</span>
+                        </span>
+                        <span className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9px] ${item.ready ? (selected ? "border-[#efd58d]/50 bg-[#efd58d]/10 text-[#ffe5a2]" : "border-[#9fb9a5]/35 bg-[#9fb9a5]/10 text-[#cce0cf]") : "border-white/15 bg-black/10 text-[#b1b9b3]"}`}>
+                          {!item.ready && <LockKeyhole className="h-2.5 w-2.5" />}
+                          {item.ready ? (selected ? "当前" : "可选") : "待配"}
+                        </span>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            </aside>
+
+            <div className="min-w-0 space-y-4">
 
           {/* 在return部分的Card内容中添加麦克风权限提示和请求按钮 */}
           {/* 在现有的Alert下方添加这段代码 */}
@@ -2647,8 +2897,12 @@ export default function Home() {
             }`}
           </div>
 
+            </div>
+          </div>
+
         </CardContent>
       </Card>
+      </div>
     </main>
   )
 }

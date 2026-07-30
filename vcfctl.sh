@@ -12,6 +12,13 @@ BACKEND_AUDIO_PORT="${BACKEND_AUDIO_PORT:-14001}"
 BACKEND_VIDEO_PORT="${BACKEND_VIDEO_PORT:-14002}"
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 WAV2LIP_PORT="${WAV2LIP_PORT:-6596}"
+# The LLM is independent from the audio/video CUDA workers.  The default is
+# the Qwen3 Instruct checkpoint on the local two-GPU vLLM route.
+LLM_API_BASE="${LLM_API_BASE:-http://127.0.0.1:18082/v1}"
+LLM_MODEL="${LLM_MODEL:-qwen3-30b-a3b-instruct-2507-fp8}"
+LLM_DISABLE_THINKING="${LLM_DISABLE_THINKING:-0}"
+LLM_TOKENIZER="${LLM_TOKENIZER:-Qwen/Qwen3-30B-A3B-Instruct-2507-FP8}"
+LLM_CONTEXT_TOKENS="${LLM_CONTEXT_TOKENS:-8192}"
 # The backend uses two independent CUDA workers: Fish TTS on physical GPU 4
 # and ASR on physical GPU 5.  Expose only those two devices to the backend;
 # inside that process they are cuda:0 and cuda:1 respectively.
@@ -20,10 +27,22 @@ WAV2LIP_GPU="${WAV2LIP_GPU:-6}"
 # Wav2Lip is launched with only WAV2LIP_GPU visible, so its process-local
 # device index must be cuda:0 even though that resolves to physical GPU 6.
 WAV2LIP_DEVICE="${WAV2LIP_DEVICE:-cuda:0}"
-# Production uses independent pools: every top-level MP4 in the silent folder
-# is eligible for silence and every top-level MP4 in the talking folder is
-# eligible for speech.  Set this to 0 only for a single-clip A/B test.
+# Production uses independent pools.  The idle pool is deliberately allowlisted
+# below because each source is quality-tested for the fixed-box silent route.
+# Set this to 0 only for a single-clip A/B test.
 VCF_REFERENCE_VIDEO_POOL="${VCF_REFERENCE_VIDEO_POOL:-1}"
+# Verified silent route: fixed per-clip crop/paste box, but the current frame
+# remains the Wav2Lip condition.  Do not enable first-frame prediction caching.
+VCF_IDLE_FIRST_FRAME_CONDITION="${VCF_IDLE_FIRST_FRAME_CONDITION:-0}"
+VCF_FORCE_FIXED_IDLE_REFERENCE_BOX="${VCF_FORCE_FIXED_IDLE_REFERENCE_BOX:-1}"
+VCF_IDLE_REFERENCE_ALLOWLIST="${VCF_IDLE_REFERENCE_ALLOWLIST:-10 - 副本.mp4,3_改-1.mp4,5_修改-1.mp4,7_修改-1.mp4,8_修改-1.mp4}"
+# The archived fixed-box result was validated at 960 -> 480 (2.0x).
+VCF_RESIZE_FACTOR="${VCF_RESIZE_FACTOR:-2.0}"
+# Fish-S2 DAC needs a following semantic batch to decode a sentence's initial
+# The source of sentence-initial phonetic errors is Fish token sampling, not
+# the DAC window.  Strict argmax fixes it without holding a future codec batch.
+FISH_S2_SAMPLING_MODE="${FISH_S2_SAMPLING_MODE:-argmax}"
+FISH_S2_CODEC_DELAY_FINAL_BATCH="${FISH_S2_CODEC_DELAY_FINAL_BATCH:-0}"
 # Explicit paths are kept for that optional single-clip test mode.
 WAV2LIP_SILENT_VIDEO_PATH="${VCF_SILENT_VIDEO_PATH:-$ROOT_DIR/wav2lip384x384/reference videos/4.mp4}"
 WAV2LIP_TALK_VIDEO_PATH="${VCF_TALK_VIDEO_PATH:-$ROOT_DIR/wav2lip384x384/reference videos talk/4.mp4}"
@@ -100,9 +119,12 @@ start_wav2lip() {
     CUDA_VISIBLE_DEVICES="$WAV2LIP_GPU" \
     WAV2LIP_DEVICE="$WAV2LIP_DEVICE" \
     VCF_REFERENCE_VIDEO_POOL="$VCF_REFERENCE_VIDEO_POOL" \
+    VCF_IDLE_FIRST_FRAME_CONDITION="$VCF_IDLE_FIRST_FRAME_CONDITION" \
+    VCF_FORCE_FIXED_IDLE_REFERENCE_BOX="$VCF_FORCE_FIXED_IDLE_REFERENCE_BOX" \
+    VCF_IDLE_REFERENCE_ALLOWLIST="$VCF_IDLE_REFERENCE_ALLOWLIST" \
     VCF_SILENT_VIDEO_PATH="$WAV2LIP_SILENT_VIDEO_PATH" \
     VCF_TALK_VIDEO_PATH="$WAV2LIP_TALK_VIDEO_PATH" \
-    VCF_RESIZE_FACTOR="${VCF_RESIZE_FACTOR:-1.5}" \
+    VCF_RESIZE_FACTOR="$VCF_RESIZE_FACTOR" \
     VCF_JPEG_QUALITY="${VCF_JPEG_QUALITY:-88}" \
     "$PYTHON_BIN" wav2lip384x384/inference_server_v6.py \
     > "$WAV2LIP_LOG" 2>&1 < /dev/null &
@@ -129,9 +151,19 @@ start_backend() {
   nohup env \
     CUDA_DEVICE_ORDER=PCI_BUS_ID \
     CUDA_VISIBLE_DEVICES="$BACKEND_GPU" \
+    HF_HOME="$ROOT_DIR/models/hf_cache" \
+    HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}" \
+    HF_HUB_DISABLE_XET=1 \
+    LLM_API_BASE="$LLM_API_BASE" \
+    LLM_MODEL="$LLM_MODEL" \
+    LLM_DISABLE_THINKING="$LLM_DISABLE_THINKING" \
+    LLM_TOKENIZER="$LLM_TOKENIZER" \
+    LLM_CONTEXT_TOKENS="$LLM_CONTEXT_TOKENS" \
     SKIP_BACKEND_WARMUP="${SKIP_BACKEND_WARMUP:-1}" \
     TTS_DEVICE="${TTS_DEVICE:-cuda:0}" \
     ASR_DEVICE="${ASR_DEVICE:-cuda:1}" \
+    FISH_S2_SAMPLING_MODE="$FISH_S2_SAMPLING_MODE" \
+    FISH_S2_CODEC_DELAY_FINAL_BATCH="$FISH_S2_CODEC_DELAY_FINAL_BATCH" \
     VCF_FRONTEND_VIDEO_HIGH_WATER_FRAMES="${VCF_FRONTEND_VIDEO_HIGH_WATER_FRAMES:-30}" \
     VCF_VIDEO_PACE_FRAME_INTERVAL_SEC="${VCF_VIDEO_PACE_FRAME_INTERVAL_SEC:-0.04}" \
     VCF_VIDEO_PREFILL_FRAMES="${VCF_VIDEO_PREFILL_FRAMES:-8}" \
@@ -143,9 +175,10 @@ start_backend() {
     VCF_VIDEO_DATA_PREFETCH="${VCF_VIDEO_DATA_PREFETCH:-1}" \
     VCF_IDLE_AUDIO_SEC="${VCF_IDLE_AUDIO_SEC:-0.16}" \
     VCF_IDLE_TOTAL_LEAD_FRAMES="${VCF_IDLE_TOTAL_LEAD_FRAMES:-14}" \
-    VCF_IDLE_PRODUCTION_INTERVAL_SEC="${VCF_IDLE_PRODUCTION_INTERVAL_SEC:-0.16}" \
+    VCF_IDLE_PRODUCTION_INTERVAL_SEC="${VCF_IDLE_PRODUCTION_INTERVAL_SEC:-0.04}" \
+    VCF_IDLE_REFILL_LOW_WATER_FRAMES="${VCF_IDLE_REFILL_LOW_WATER_FRAMES:-8}" \
     VCF_IDLE_TELEMETRY_SAFETY_FRAMES="${VCF_IDLE_TELEMETRY_SAFETY_FRAMES:-2}" \
-    VCF_IDLE_RESULT_HIGH_WATER_FRAMES="${VCF_IDLE_RESULT_HIGH_WATER_FRAMES:-1}" \
+    VCF_IDLE_RESULT_HIGH_WATER_FRAMES="${VCF_IDLE_RESULT_HIGH_WATER_FRAMES:-8}" \
     IDLE_VIDEO_PATH="${IDLE_VIDEO_PATH:-$ROOT_DIR/wav2lip384x384/reference videos/4.mp4}" \
     "$PYTHON_BIN" test_main.py > "$BACKEND_LOG" 2>&1 < /dev/null &
   echo $! > "$BACKEND_PID"

@@ -92,3 +92,39 @@ wav2lip384x384/*.onnx
 wav2lip384x384/*.pb
 wav2lip384x384/*.mp4
 wav2lip384x384/*.wav
+
+# Runtime state, generated media and discarded local experiments
+*.pid
+*.bak*
+*.codex_pre_*
+$out/
+.codex_backup/
+.codex_opt/
+audio_debug_*/
+codex_backups/
+codex_from_*/
+codex_tests/
+codex_tts_renders/
+codex_tts_*.json
+codex_tts_*.py
+test_assets/
+test_codec_output/
+web_files/
+work/
+musetalk/
+SoulX-FlashHead/
+
+# Frontend build and editor output
+frontend/.next/
+frontend/.idea/
+frontend/*.log
+frontend/**/*.bak*
+frontend/**/*.codex_pre_*
+
+# Character RAG runtime state
+character_rag/data/
+character_rag/logs/
+character_rag/**/*.sqlite
+
+# One-off Wav2Lip comparison scripts; retain the production server only.
+wav2lip384x384/codex_test_*.py

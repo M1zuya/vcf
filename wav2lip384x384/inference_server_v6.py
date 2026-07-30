@@ -14,6 +14,7 @@ import scipy, cv2, os, sys, argparse
 import audio
 import requests
 import subprocess, random, string, urllib
+import hashlib
 from tqdm import tqdm
 from glob import glob
 import torch, face_detection
@@ -122,6 +123,24 @@ args.img_size = 384
 JPEG_QUALITY = int(np.clip(int(os.environ.get('VCF_JPEG_QUALITY', '68')), 60, 95))
 POSTPROCESS_WORKERS = int(np.clip(int(os.environ.get('VCF_POSTPROCESS_WORKERS', '3')), 1, 8))
 ENABLE_IDLE_MOUTH_STABILIZE = os.environ.get('VCF_IDLE_MOUTH_STABILIZE', '0').lower() in {'1', 'true', 'yes', 'on'}
+# The verified idle route fixes only each source clip's crop/paste box.  Every
+# current carrier frame remains the Wav2Lip visual condition and is inferred
+# normally.  This removes detector-coordinate jitter without freezing the
+# source face, head motion, or blink texture from the first frame.
+# First-frame conditioning is retained strictly as an explicit A/B opt-in.
+ENABLE_IDLE_FIRST_FRAME_CONDITION = os.environ.get(
+    'VCF_IDLE_FIRST_FRAME_CONDITION', '0'
+).lower() in {'1', 'true', 'yes', 'on'}
+# Idle clips are deliberately restricted to the fixed-box route.  The content
+# pipeline now owns asset eligibility: do not silently route a live idle clip
+# back through a dynamic detection box, because that reintroduces the exact
+# detector jitter this mode is meant to remove.
+FORCE_FIXED_IDLE_REFERENCE_BOX = os.environ.get(
+    'VCF_FORCE_FIXED_IDLE_REFERENCE_BOX', '1'
+).lower() in {'1', 'true', 'yes', 'on'}
+IDLE_FIXED_PREDICTION_CACHE_MAX = max(
+    1, int(os.environ.get('VCF_IDLE_FIXED_PREDICTION_CACHE_MAX', '32'))
+)
 
 
 last_tts_id = -1
@@ -134,6 +153,11 @@ inversed = False
 
 face_crop_data_dict = {}
 model = None
+# A zero-audio / fixed-first-frame Wav2Lip condition has one valid prediction
+# per reference clip.  Keep that exact prediction for the whole idle segment
+# instead of re-running the network for every 160 ms filler request.
+idle_fixed_prediction_cache = {}
+idle_fixed_prediction_lock = threading.Lock()
 full_frames = None
 fps = None
 out = None
@@ -150,7 +174,7 @@ inference_videos_say = []
 _wav2lip_dir = os.path.dirname(os.path.abspath(__file__))
 
 
-def _resolve_reference_videos(directory, override_env):
+def _resolve_reference_videos(directory, override_env, allowlist_env=None):
     """Resolve one explicit clip or the complete reference-video pool.
 
     Pool mode deliberately scans only the folder itself: backups and temporary
@@ -161,13 +185,25 @@ def _resolve_reference_videos(directory, override_env):
     # single-file override available, but make it an explicit opt-out rather
     # than silently starting with no clips when no environment is configured.
     if os.environ.get('VCF_REFERENCE_VIDEO_POOL', '1') == '1':
+        allowed_names = {
+            item.strip() for item in os.environ.get(allowlist_env, '').split(',')
+            if item.strip()
+        } if allowlist_env else set()
         videos = [
             os.path.join(directory, name)
             for name in sorted(os.listdir(directory))
             if name.lower().endswith('.mp4')
             and os.path.isfile(os.path.join(directory, name))
+            and (not allowed_names or name in allowed_names)
         ] if os.path.isdir(directory) else []
-        print(f"Reference pool {directory}: {len(videos)} video(s)")
+        if allowed_names:
+            missing = sorted(allowed_names - {os.path.basename(path) for path in videos})
+            print(
+                f"Reference pool {directory}: {len(videos)} allowlisted video(s); "
+                f"missing={missing}"
+            )
+        else:
+            print(f"Reference pool {directory}: {len(videos)} video(s)")
         return videos
     return [override] if override and os.path.exists(override) else []
 
@@ -175,6 +211,7 @@ def _resolve_reference_videos(directory, override_env):
 inference_videos = _resolve_reference_videos(
     os.path.join(_wav2lip_dir, 'reference videos'),
     'VCF_SILENT_VIDEO_PATH',
+    'VCF_IDLE_REFERENCE_ALLOWLIST',
 )
 inference_videos_say = _resolve_reference_videos(
     os.path.join(_wav2lip_dir, 'reference videos talk'),
@@ -268,7 +305,8 @@ def face_detect(images):
     del detector
     return results 
 
-def datagen(frames, mels, pre_face_det_results=pre_face_det_results):
+def datagen(frames, mels, pre_face_det_results=pre_face_det_results,
+            silent_anchor_face_data=None):
     img_batch, mel_batch, frame_batch, coords_batch = [], [], [], []
 
     for i, m in enumerate(mels):
@@ -277,7 +315,17 @@ def datagen(frames, mels, pre_face_det_results=pre_face_det_results):
         if i >= len(pre_face_det_results):
             print(len(pre_face_det_results))
             break
-        face, coords = pre_face_det_results[idx].copy()
+        # Every output frame keeps its current source frame and current paste
+        # coordinates. For silence only, Wav2Lip receives the first stable face
+        # crop of the selected video as its visual condition. Do not lock the
+        # paste box: the source head must still move with the original video.
+        if silent_anchor_face_data is not None:
+            face, _anchor_coords = silent_anchor_face_data[idx]
+            face = face.copy()
+            _current_face, coords = pre_face_det_results[idx]
+            coords = tuple(coords)
+        else:
+            face, coords = pre_face_det_results[idx].copy()
 
         face = cv2.resize(face, (args.img_size, args.img_size))
             
@@ -345,6 +393,206 @@ def load_model(path):
 # time by the shared source FIFO.
 OUTPUT_FPS = 25.0
 
+# A reference MP4 is decoded once and then reused as a cyclic source.  The
+# frame-to-frame detector jitter is therefore not useful motion: a one-pixel
+# crop shift is enlarged by the 384x384 Wav2Lip input and becomes visible as a
+# silent-lip twitch.  Keep one median crop per source clip by default.  The
+# source *frame* still advances normally, so small natural head movement,
+# blinking and body motion are preserved.
+FIXED_REFERENCE_FACE_BOX = os.environ.get(
+    'VCF_FIXED_REFERENCE_FACE_BOX', '1'
+).strip().lower() not in {'0', 'false', 'no', 'off'}
+# Fixed crops are only safe for genuinely near-static idle footage.  These are
+# ratios of the full clip's face-centre/face-size span to its median face size.
+# A 4% face-width shift is already several pixels in the 384 model input and
+# is visually a real head movement rather than detector noise.
+FIXED_REFERENCE_BOX_MAX_CENTER_DRIFT_RATIO = float(
+    os.environ.get('VCF_FIXED_REFERENCE_BOX_MAX_CENTER_DRIFT_RATIO', '0.04')
+)
+FIXED_REFERENCE_BOX_MAX_SIZE_DRIFT_RATIO = float(
+    os.environ.get('VCF_FIXED_REFERENCE_BOX_MAX_SIZE_DRIFT_RATIO', '0.05')
+)
+# A head can yaw in place while its rectangular detection box barely changes.
+# Use eyes/nose only as a one-time source-asset guard for those cases.  This
+# never runs in the streaming request path and does not touch the mouth pixels.
+REFERENCE_POSE_GUARD_ENABLED = os.environ.get(
+    'VCF_REFERENCE_POSE_GUARD_ENABLED', '1'
+).strip().lower() not in {'0', 'false', 'no', 'off'}
+REFERENCE_POSE_NOSE_OFFSET_SPAN_MAX = float(
+    os.environ.get('VCF_REFERENCE_POSE_NOSE_OFFSET_SPAN_MAX', '0.045')
+)
+REFERENCE_POSE_SAMPLE_COUNT = max(8, int(os.environ.get(
+    'VCF_REFERENCE_POSE_SAMPLE_COUNT', '40'
+)))
+# These two current source assets have a measured in-place yaw despite their
+# near-static detector rectangles.  Keep this explicit safety override until
+# a replacement asset is supplied; deployments can extend it with a comma
+# separated ``VCF_FORCE_DYNAMIC_REFERENCE_VIDEOS`` value.
+FORCE_DYNAMIC_REFERENCE_VIDEOS = {
+    item.strip() for item in os.environ.get(
+        'VCF_FORCE_DYNAMIC_REFERENCE_VIDEOS',
+        '3_改-1.mp4,7_修改-1.mp4',
+    ).split(',') if item.strip()
+}
+_reference_pose_detector = None
+
+
+def _reference_has_material_pose_change(frames, source_name):
+    """Detect a yaw change that cannot be observed from a face rectangle.
+
+    The source video is fully available at startup, so sparse landmark samples
+    are sufficient and add no online latency.  The nose's horizontal location
+    relative to the eye midpoint is invariant to screen translation but moves
+    during a head turn.  A clip with a real pose change must retain dynamic
+    crop/paste geometry instead of a fixed Wav2Lip box.
+    """
+    global _reference_pose_detector
+    if not REFERENCE_POSE_GUARD_ENABLED or len(frames) < 3:
+        return False
+
+    try:
+        if _reference_pose_detector is None:
+            from facexlib.detection import init_detection_model
+            _reference_pose_detector = init_detection_model(
+                'retinaface_mobile0.25', half=False, device=device
+            )
+
+        # ``init`` stores each forward reference followed by its exact reverse.
+        # Sample only the forward half; testing the reverse would add no signal.
+        forward_count = max(1, len(frames) // 2)
+        sample_count = min(REFERENCE_POSE_SAMPLE_COUNT, forward_count)
+        sample_indices = np.unique(np.linspace(
+            0, forward_count - 1, num=sample_count, dtype=np.int32
+        ))
+        offsets = []
+        missing = 0
+        for index in sample_indices:
+            with torch.no_grad():
+                faces = _reference_pose_detector.detect_faces(
+                    frames[int(index)], conf_threshold=0.55
+                )
+            if len(faces) == 0:
+                missing += 1
+                continue
+            landmarks = faces[0, 5:15].reshape(5, 2).astype(np.float32)
+            left_eye, right_eye, nose = landmarks[:3]
+            eye_span = float(np.linalg.norm(right_eye - left_eye))
+            if eye_span < 1.0:
+                missing += 1
+                continue
+            eye_midpoint = (left_eye + right_eye) * 0.5
+            offsets.append(float((nose[0] - eye_midpoint[0]) / eye_span))
+
+        if len(offsets) < max(4, len(sample_indices) * 0.75):
+            # An unreliable landmark track is unsafe for a fixed crop too.
+            print(
+                f'Reference pose fallback for {source_name}: '
+                f'landmarks unavailable ({len(offsets)}/{len(sample_indices)}); '
+                'using dynamic 5-frame boxes'
+            )
+            return True
+
+        pose_span = float(np.percentile(offsets, 95) - np.percentile(offsets, 5))
+        if pose_span > REFERENCE_POSE_NOSE_OFFSET_SPAN_MAX:
+            print(
+                f'Reference pose fallback for {source_name}: '
+                f'nose/eye yaw span={pose_span:.1%}; using dynamic 5-frame boxes'
+            )
+            return True
+        return False
+    except Exception as exc:
+        # Keep the existing, tested box-motion guard if the optional landmark
+        # detector cannot be initialized on a different deployment.
+        print(f'Reference pose guard unavailable for {source_name}: {exc}')
+        return False
+
+
+def _release_reference_pose_detector():
+    """Release the optional startup-only landmark model before warmup."""
+    global _reference_pose_detector
+    if _reference_pose_detector is not None:
+        del _reference_pose_detector
+        _reference_pose_detector = None
+        if str(device).startswith('cuda'):
+            torch.cuda.empty_cache()
+
+
+def _make_fixed_reference_face_data(
+    frames, detected_face_data, *, enabled=None, source_name='reference',
+    force_fixed=False,
+):
+    """Return Wav2Lip inputs using one robust crop for one reference MP4.
+
+    Face detection is deliberately still performed on every source frame: it
+    validates the asset and supplies the clip-level median.  Only the crop
+    coordinates used by Wav2Lip/compositing are fixed; no source pixels are
+    frozen and no mouth-only compositing is introduced.
+    """
+    if enabled is None:
+        enabled = FIXED_REFERENCE_FACE_BOX
+    if not enabled or len(detected_face_data) <= 1:
+        return detected_face_data, None
+    if source_name in FORCE_DYNAMIC_REFERENCE_VIDEOS and not force_fixed:
+        print(
+            f'Reference forced-dynamic fallback for {source_name}; '
+            'using dynamic 5-frame boxes'
+        )
+        return detected_face_data, None
+
+    raw_boxes = np.asarray(
+        [coords for _face, coords in detected_face_data], dtype=np.float32
+    )
+    widths = raw_boxes[:, 3] - raw_boxes[:, 2]
+    heights = raw_boxes[:, 1] - raw_boxes[:, 0]
+    median_width = max(float(np.median(widths)), 1.0)
+    median_height = max(float(np.median(heights)), 1.0)
+    center_x = (raw_boxes[:, 2] + raw_boxes[:, 3]) * 0.5
+    center_y = (raw_boxes[:, 0] + raw_boxes[:, 1]) * 0.5
+    center_drift_x = float(np.ptp(center_x) / median_width)
+    center_drift_y = float(np.ptp(center_y) / median_height)
+    width_drift = float(np.ptp(widths) / median_width)
+    height_drift = float(np.ptp(heights) / median_height)
+    has_material_motion = (
+        max(center_drift_x, center_drift_y) > FIXED_REFERENCE_BOX_MAX_CENTER_DRIFT_RATIO
+        or max(width_drift, height_drift) > FIXED_REFERENCE_BOX_MAX_SIZE_DRIFT_RATIO
+    )
+    if has_material_motion and not force_fixed:
+        print(
+            'Reference motion fallback for {}: center=({:.1%}, {:.1%}), '
+            'size=({:.1%}, {:.1%}); using dynamic 5-frame boxes'.format(
+                source_name, center_drift_x, center_drift_y,
+                width_drift, height_drift,
+            )
+        )
+        return detected_face_data, None
+
+    if not force_fixed and _reference_has_material_pose_change(frames, source_name):
+        return detected_face_data, None
+
+    if force_fixed:
+        print(
+            f'Idle fixed-box route forced for {source_name}; '
+            'motion and pose fallbacks are disabled',
+            flush=True,
+        )
+
+    y1, y2, x1, x2 = np.rint(np.median(raw_boxes, axis=0)).astype(np.int32)
+    height, width = frames[0].shape[:2]
+    y1, y2 = int(np.clip(y1, 0, height)), int(np.clip(y2, 0, height))
+    x1, x2 = int(np.clip(x1, 0, width)), int(np.clip(x2, 0, width))
+    if y2 - y1 < 8 or x2 - x1 < 8:
+        raise ValueError(
+            'Invalid fixed reference face box: '
+            f'(y1={y1}, y2={y2}, x1={x1}, x2={x2})'
+        )
+
+    fixed_coords = (y1, y2, x1, x2)
+    fixed_data = [
+        [frame[y1:y2, x1:x2].copy(), fixed_coords]
+        for frame in frames
+    ]
+    return fixed_data, fixed_coords
+
 
 def _probe_video_timing(video_path):
     """Return decoded-frame timestamps and container duration from ffprobe."""
@@ -376,7 +624,7 @@ def _probe_video_timing(video_path):
         return [], 0.0, 0.0
 
 
-def init(face_path):
+def init(face_path, fixed_reference_box=None, force_fixed_reference_box=False):
     args.face = face_path
     if not os.path.isfile(args.face):
         raise ValueError('--face argument must be a valid path to video/image file')
@@ -470,6 +718,25 @@ def init(face_path):
         y1, y2, x1, x2 = args.box
         pre_face_det_results = [[f[y1: y2, x1:x2], (y1, y2, x1, x2)] for f in frames]
 
+    pre_face_det_results, applied_fixed_reference_box = _make_fixed_reference_face_data(
+        full_frames,
+        pre_face_det_results,
+        enabled=fixed_reference_box,
+        source_name=os.path.basename(face_path),
+        force_fixed=force_fixed_reference_box,
+    )
+    if applied_fixed_reference_box is not None:
+        print(
+            'Fixed reference face box enabled for {}: '
+            '(y1={}, y2={}, x1={}, x2={})'.format(
+                os.path.basename(face_path), *applied_fixed_reference_box
+            )
+        )
+    else:
+        print('Fixed reference face box disabled or not applicable for {}'.format(
+            os.path.basename(face_path)
+        ))
+
     print("Number of frames available for inference: "+str(len(full_frames)))
 
     return full_frames, fps, pre_face_det_results
@@ -527,6 +794,10 @@ def get_frames_from_queue(num_frames, sentence_id):
 
     collected_frames = []
     collected_face_data = []
+    # One entry per returned frame: the immutable first face crop of the
+    # selected source clip. It is used only when the actual input audio is
+    # silent; voiced output always uses each current dynamic face condition.
+    collected_sequence_anchor_data = []
     remaining = num_frames
 
     while remaining > 0:
@@ -535,21 +806,24 @@ def get_frames_from_queue(num_frames, sentence_id):
 
         current_frames = video_frames_queue[0]
         current_face_data = face_data_queue[0]
+        sequence_anchor = current_face_data[0]
 
         if len(current_frames) <= remaining:
             collected_frames.extend(frame.copy() for frame in current_frames)
             collected_face_data.extend(current_face_data)
+            collected_sequence_anchor_data.extend([sequence_anchor] * len(current_frames))
             remaining -= len(current_frames)
             video_frames_queue.popleft()
             face_data_queue.popleft()
         else:
             collected_frames.extend(frame.copy() for frame in current_frames[:remaining])
             collected_face_data.extend(current_face_data[:remaining])
+            collected_sequence_anchor_data.extend([sequence_anchor] * remaining)
             video_frames_queue[0] = current_frames[remaining:]
             face_data_queue[0] = current_face_data[remaining:]
             remaining = 0
 
-    return collected_frames, collected_face_data
+    return collected_frames, collected_face_data, collected_sequence_anchor_data
 
 # ============================================================
 # V4: 高清原帧保底 + 嘴部 ROI 时序稳定/牙齿增强
@@ -765,9 +1039,49 @@ def postprocess_legacy_full_face(pred_384, frame, coords):
     frame[target_y1:target_y2, target_x1:target_x2] = blended.astype(np.uint8)
     return frame
 
+
+def postprocess_idle_first_frame_core(pred_384, frame, coords):
+    """Composite only a stable Wav2Lip mouth into the current face box.
+
+    The model condition is the source clip's stable first face; ``coords`` are
+    nevertheless from the current frame. This keeps head motion while excluding
+    blink-driven visual conditioning from the silent mouth prediction.
+    """
+    y1, y2, x1, x2 = [int(value) for value in coords]
+    frame_h, frame_w = frame.shape[:2]
+    y1, y2 = max(0, y1), min(frame_h, y2)
+    x1, x2 = max(0, x1), min(frame_w, x2)
+    height, width = y2 - y1, x2 - x1
+    if height < 8 or width < 8:
+        return frame
+
+    original = frame[y1:y2, x1:x2].astype(np.float32)
+    generated = cv2.resize(pred_384.astype(np.uint8), (width, height), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    # Keep the blend strictly local: the opaque inner ellipse contains lips and
+    # mouth cavity; only a narrow 6–10 px-equivalent skin ring is feathered.
+    # A broad exponential feather makes a fixed mouth look pasted over a moving
+    # face, so do not blend the cheeks, nose or eyes here.
+    alpha = _soft_ellipse_mask(
+        height, width,
+        top=0.585,
+        bottom=0.805,
+        width=0.580,
+        feather=0.105,
+    )
+    generated = _color_match_boundary(generated, original, alpha)
+    blended = generated * alpha[..., None] + original * (1.0 - alpha[..., None])
+    frame[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
+    return frame
+
 def _compose_full_face(item):
     prediction, frame, coords = item
     return postprocess_legacy_full_face(prediction, frame, coords)
+
+
+def _compose_and_encode_idle_first_frame_core(item):
+    prediction, frame, coords = item
+    composed = postprocess_idle_first_frame_core(prediction, frame, coords)
+    return _encode_jpeg_b64(composed)
 
 
 def _encode_jpeg_b64(frame):
@@ -899,6 +1213,82 @@ class VideoRequest(BaseModel):
     audio_url: str
 
 
+def _infer_wav2lip_batch(model, img_batch, mel_batch):
+    """Run one normalized Wav2Lip batch and retain its original frame count."""
+    actual_batch = len(img_batch)
+    warm_batch = next(
+        size for size in (4, 6, 8, args.wav2lip_batch_size)
+        if actual_batch <= size
+    )
+    if warm_batch > actual_batch:
+        pad_count = warm_batch - actual_batch
+        img_batch = np.concatenate(
+            [img_batch, np.repeat(img_batch[-1:], pad_count, axis=0)], axis=0
+        )
+        mel_batch = np.concatenate(
+            [mel_batch, np.repeat(mel_batch[-1:], pad_count, axis=0)], axis=0
+        )
+
+    img_tensor = torch.FloatTensor(
+        np.transpose(img_batch, (0, 3, 1, 2))
+    ).to(device)
+    mel_tensor = torch.FloatTensor(
+        np.transpose(mel_batch, (0, 3, 1, 2))
+    ).to(device)
+    with torch.no_grad():
+        prediction = model(mel_tensor, img_tensor)
+    return prediction.cpu().numpy().transpose(0, 2, 3, 1)[:actual_batch] * 255.
+
+
+def _idle_fixed_prediction_key(img, mel):
+    """Key an exact zero-audio / fixed-first-frame model condition."""
+    digest = hashlib.blake2b(digest_size=16)
+    digest.update(np.ascontiguousarray(img).tobytes())
+    digest.update(np.ascontiguousarray(mel).tobytes())
+    return digest.digest()
+
+
+def _cached_idle_fixed_predictions(model, img_batch, mel_batch):
+    """Match the lab's one-fixed-prediction-per-idle-reference behavior."""
+    keys = [
+        _idle_fixed_prediction_key(img, mel)
+        for img, mel in zip(img_batch, mel_batch)
+    ]
+    missing = {}
+    resolved = {}
+    with idle_fixed_prediction_lock:
+        for index, key in enumerate(keys):
+            cached = idle_fixed_prediction_cache.get(key)
+            if cached is None:
+                missing.setdefault(key, index)
+            else:
+                resolved[key] = cached
+
+    if missing:
+        representative_indices = list(missing.values())
+        inferred = _infer_wav2lip_batch(
+            model,
+            img_batch[representative_indices],
+            mel_batch[representative_indices],
+        )
+        with idle_fixed_prediction_lock:
+            for key, prediction in zip(missing, inferred):
+                cached = idle_fixed_prediction_cache.get(key)
+                if cached is None:
+                    idle_fixed_prediction_cache[key] = prediction.copy()
+                    cached = idle_fixed_prediction_cache[key]
+                    while len(idle_fixed_prediction_cache) > IDLE_FIXED_PREDICTION_CACHE_MAX:
+                        idle_fixed_prediction_cache.pop(next(iter(idle_fixed_prediction_cache)))
+                resolved[key] = cached
+        print(
+            f'[IdleFixed] cached {len(missing)} stable Wav2Lip condition(s); '
+            f'cache_size={len(idle_fixed_prediction_cache)}',
+            flush=True,
+        )
+
+    return np.stack([resolved[key] for key in keys], axis=0)
+
+
 def main_generator(model, audio_path, tts_id, sentence_id):
     global silent_composed_mouth_state
     tt_start = time.time()
@@ -945,46 +1335,56 @@ def main_generator(model, audio_path, tts_id, sentence_id):
             mel_chunks.append(mel[:, len(mel[0]) - mel_step_size:])
         else:
             mel_chunks.append(mel[:, start_idx : start_idx + mel_step_size])
+
+    # Keep the acoustic condition byte-identical for every true-silence frame.
+    # This is still a normal Wav2Lip inference; it simply prevents tiny
+    # numerical differences between silent mel windows from changing the mouth.
+    if is_silent_audio and mel_chunks:
+        fixed_silence_mel = mel_chunks[0].copy()
+        mel_chunks = [fixed_silence_mel for _ in mel_chunks]
     
     print(f"生成视频帧数: {len(mel_chunks)}")
     
     # sentence_id=0 selects idle footage. A non-zero silent filler deliberately
     # remains on talking footage while TTS prepares its next voiced chunk.
-    full_frames, pre_face_det_results = get_frames_from_queue(num_frames, sentence_id)
+    # Both kinds of truly silent audio use the selected clip's first stable face
+    # as the Wav2Lip condition while retaining each current frame's paste box.
+    full_frames, pre_face_det_results, sequence_anchor_face_data = get_frames_from_queue(num_frames, sentence_id)
 
     first_chunk = True
 
     if is_silent_audio:
         print(f"[Silence] Wav2Lip inference for {len(full_frames)} frames (talk_mode={sentence_id != 0})")
 
-    gen = datagen(full_frames.copy(), mel_chunks, pre_face_det_results=pre_face_det_results)
+    use_idle_first_frame_condition = (
+        ENABLE_IDLE_FIRST_FRAME_CONDITION and is_silent_audio
+    )
+    if use_idle_first_frame_condition:
+        print(
+            f"[Silence] fixed first-frame Wav2Lip condition enabled for "
+            f"{len(full_frames)} frames "
+            f"({'fixed' if sentence_id == 0 else 'dynamic'} paste coordinates)",
+            flush=True,
+        )
+    gen = datagen(
+        full_frames.copy(), mel_chunks,
+        pre_face_det_results=pre_face_det_results,
+        silent_anchor_face_data=(
+            sequence_anchor_face_data if use_idle_first_frame_condition else None
+        ),
+    )
 
     # 每个流请求独立维护上一帧嘴部，避免并发请求之间串帧。
     temporal_state = {'prev': None}
     for i, (img_batch, mel_batch, frames, coords) in enumerate(gen):
-        # cuDNN pays a very large one-time selection cost for every unseen batch
-        # shape on this host. Normalize arbitrary TTS chunk sizes to four warm
-        # buckets, retaining the original number of output frames after inference.
-        actual_batch = len(img_batch)
-        warm_batch = next(
-            size for size in (4, 6, 8, args.wav2lip_batch_size)
-            if actual_batch <= size
-        )
-        if warm_batch > actual_batch:
-            pad_count = warm_batch - actual_batch
-            img_batch = np.concatenate(
-                [img_batch, np.repeat(img_batch[-1:], pad_count, axis=0)], axis=0
-            )
-            mel_batch = np.concatenate(
-                [mel_batch, np.repeat(mel_batch[-1:], pad_count, axis=0)], axis=0
-            )
-        img_batch = torch.FloatTensor(np.transpose(img_batch, (0, 3, 1, 2))).to(device)
-        mel_batch = torch.FloatTensor(np.transpose(mel_batch, (0, 3, 1, 2))).to(device)
-
-        with torch.no_grad():
-            pred = model(mel_batch, img_batch)
-
-        pred = pred.cpu().numpy().transpose(0, 2, 3, 1)[:actual_batch] * 255.
+        # The lab's stable result comes from one Wav2Lip prediction for an
+        # unchanged silent condition.  Production idle now uses that exact
+        # behavior across 160 ms requests; talking and transition paths keep
+        # the normal per-batch inference route.
+        if sentence_id == 0 and use_idle_first_frame_condition:
+            pred = _cached_idle_fixed_predictions(model, img_batch, mel_batch)
+        else:
+            pred = _infer_wav2lip_batch(model, img_batch, mel_batch)
 
         if not is_silent_audio:
             silent_prediction_states[0] = None
@@ -992,25 +1392,13 @@ def main_generator(model, audio_path, tts_id, sentence_id):
             silent_composed_mouth_state = None
 
         if args.legacy_full_face:
-            if is_silent_audio and sentence_id == 0:
-                # Idle silence must still use Wav2Lip for moustache/lip texture,
-                # then lock the composed mouth region to suppress pucker drift.
-                # The normalized prediction is already stabilized above.
-                # Blending the previous *composed screen-space patch* a second
-                # time creates a visible double image when the head turns.
-                composed_frames = postprocess_executor.map(
-                    _compose_full_face, zip(pred, frames, coords)
-                )
-                encoded_frames = postprocess_executor.map(
-                    _encode_jpeg_b64, composed_frames
-                )
-            else:
-                # OpenCV compositing and JPEG encoding release the GIL. Running
-                # these CPU stages in parallel hides them behind each other and
-                # gives the 30 FPS stream enough margin for short TTS chunks.
-                encoded_frames = postprocess_executor.map(
-                    _compose_and_encode_full_face, zip(pred, frames, coords)
-                )
+            # Temporary production fallback: a single normal Wav2Lip full-face
+            # composite.  Do not paste an independently transformed mouth onto
+            # the raw source frame; that geometry can never remain pixel-aligned
+            # with a moving source face.
+            encoded_frames = postprocess_executor.map(
+                _compose_and_encode_full_face, zip(pred, frames, coords)
+            )
         else:
             encoded_frames = []
             for p, f, c in zip(pred, frames, coords):
@@ -1155,16 +1543,33 @@ async def startup_event():
     # 预加载静音视频序列
     for face_path in inference_videos:
         try:
-            full_frames_seq, fps, face_data_seq = init(face_path=face_path)
+            # Silence benefits from a stable crop: detector-box jitter otherwise
+            # gets amplified by the 384x384 model input into a lip twitch.
+            full_frames_seq, fps, face_data_seq = init(
+                face_path=face_path,
+                fixed_reference_box=True,
+                force_fixed_reference_box=FORCE_FIXED_IDLE_REFERENCE_BOX,
+            )
             all_silent_sequences.append((full_frames_seq, face_data_seq))
             silent_sequence_names.append(os.path.basename(face_path))
         except Exception as e:
             print(f"Error loading silent video {face_path}: {e}")
+
+    # The landmark detector is used only to classify silence assets.  Do not
+    # retain it beside Wav2Lip while the talking pool and live requests run.
+    _release_reference_pose_detector()
     
     # 预加载说话视频序列
     for face_path in inference_videos_say:
         try:
-            full_frames_seq, fps, face_data_seq = init(face_path=face_path)
+            # Talking clips carry real head and jaw motion.  A fixed screen
+            # crop makes their moving source face and the full-face Wav2Lip
+            # prediction overlap, which is perceived as a double/ghost mouth.
+            # Keep the project's original official 5-frame smoothed boxes so
+            # each speech frame follows the source geometry.
+            full_frames_seq, fps, face_data_seq = init(
+                face_path=face_path, fixed_reference_box=False
+            )
             all_talking_sequences.append((full_frames_seq, face_data_seq))
             talking_sequence_names.append(os.path.basename(face_path))
         except Exception as e:

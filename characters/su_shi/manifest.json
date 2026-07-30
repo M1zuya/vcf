@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "su_shi",
+  "ready": true,
+  "ui": {
+    "name": "苏轼",
+    "title": "东坡居士",
+    "description": "以苏轼生平、作品与经审核资料为依据的数字角色。",
+    "greeting": ""
+  },
+  "runtime": {
+    "legacy_runtime": false,
+    "prompt_file": "persona.md"
+  },
+  "knowledge": {
+    "namespace": "su_shi_v1"
+  }
+}

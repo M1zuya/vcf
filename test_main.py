@@ -32,7 +32,7 @@ if 'ASR_DEVICE' not in os.environ:
     os.environ['ASR_DEVICE'] = 'cuda:5'
 
 # 先设置环境变量，再导入依赖模块
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, HTTPException, WebSocket
 import uvicorn
 from torch.multiprocessing import Process, Queue, Value, Lock, set_start_method
 from scipy.io import wavfile
@@ -44,6 +44,7 @@ from websockets.exceptions import ConnectionClosedError
 from fastapi.middleware.cors import CORSMiddleware
 from torch.multiprocessing import Value, Array
 from pydantic import BaseModel
+from character_registry import CharacterProfile, CharacterRegistry
 import queue
 import asyncio
 import cv2
@@ -51,6 +52,7 @@ import cv2
 # 在导入 asr_tts2 之前确保环境变量已设置
 from asr_tts2 import asr, unified_stream_tts, warmup_tts_for_serve, prepare_tts_worker, resample_audio_16k, TTS_ENGINE, reset_xtts_first_sentence_flag, warmup_tts_inference
 import ssllm2  # 单独导入，避免 asyncio 导入问题
+import rag_client  # 真实链路中的检索与会话记忆桥接
 from inference_invoker import inference  # 导入推理函数
 
 ENABLE_TTS_DE_ESS = os.environ.get('ENABLE_TTS_DE_ESS', '0').lower() in {'1', 'true', 'yes', 'on'}
@@ -347,10 +349,16 @@ class LengthData(BaseModel):
     display_gap_events: int = 0
     speech_underrun_events: int = 0
 
+
+class CharacterSelectData(BaseModel):
+    token: str
+    character_id: str
+
 set_start_method("spawn", force=True)
 
 port = 14001  # 修改端口，避免与 14001 冲突
 app = FastAPI()
+character_registry = CharacterRegistry(os.path.join(os.path.dirname(__file__), "characters"))
 
 app.add_middleware(
     CORSMiddleware,
@@ -362,17 +370,49 @@ app.add_middleware(
 )
 
 
+@app.get("/characters")
+async def list_characters():
+    """Public role cards.  No private asset paths are exposed to the browser."""
+    return {"default_id": character_registry.default_id, "characters": character_registry.list_public()}
+
+
+@app.post("/characters/select")
+async def select_character(data: CharacterSelectData):
+    try:
+        profile = character_registry.select(data.token, data.character_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="character not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return {"character": profile.public()}
+
+
 # 流式调用大模型得到结果
-async def ask_llm_by_stream(query, history_messages, max_message_turns, _tts_id, text_queue, response_audios_path, req_timestamp):
+async def ask_llm_by_stream(query, history_messages, max_message_turns, _tts_id, text_queue, response_audios_path, req_timestamp, rag_user_id, rag_session_id, character: CharacterProfile):
     """
     LLM 流式返回后，每遇到标点符号就构成一个小段落，立即送入 TTS 生成音频
     """
     split_list = ["。", "，", "？", ",", "?", ":", ";", "!", "！", "\n"]
     collected_messages = []
+    full_response_parts = []
     sentence_id = 1
-    
-    async for chunk in ssllm2.chat_with_stream(query, history_messages, max_message_turns):
+
+    # This is the production branch: retrieve first, then pass the evidence to
+    # the same local vLLM stream the service already uses for TTS.
+    role_scope = rag_session_id if character.legacy_runtime else f"{character.character_id}:{rag_session_id}"
+    rag_context, _rag_result = await rag_client.retrieve_context(
+        query, rag_user_id, role_scope, character.character_id
+    )
+    async for chunk in ssllm2.chat_with_stream(
+        query,
+        history_messages,
+        max_message_turns,
+        rag_context=rag_context,
+        system_prompt=character.system_prompt(),
+        opening_message="" if character.legacy_runtime else character.greeting,
+    ):
         collected_messages.append(chunk)
+        full_response_parts.append(chunk)
         
         # 每遇到标点符号，就构成一个小段落送入 TTS
         if chunk in split_list:
@@ -400,7 +440,21 @@ async def ask_llm_by_stream(query, history_messages, max_message_turns, _tts_id,
         "tts_id": _tts_id,
         "timestamp": req_timestamp,
     })
+    full_answer = "".join(full_response_parts).strip()
+    memory_candidate = None
+    if full_answer:
+        history_messages.extend([
+            {"role": "user", "content": query},
+            {"role": "assistant", "content": full_answer},
+        ])
+        del history_messages[:-max_message_turns * 2]
+        # RAG's durable session state is written only after the actual vLLM
+        # answer is complete, so it records what was really spoken.
+        memory_candidate = await rag_client.record_turn(
+            query, full_answer, rag_user_id, role_scope, character.character_id
+        )
     print('大模型调用结束')
+    return memory_candidate
 
 @app.post("/length")
 async def update_length(data: LengthData):
@@ -429,6 +483,7 @@ async def update_length(data: LengthData):
 @app.websocket("/audio/{token}")
 async def asr_process(websocket: WebSocket, token: str):
     await websocket.accept()
+    character = character_registry.for_token(token)
     print('---------- audio accept ----------')
     global audio_flag, audio_generation, current_timestamp
     # A late disconnect from an older browser socket must not mark a newer
@@ -455,16 +510,47 @@ async def asr_process(websocket: WebSocket, token: str):
     while not audio_queue.empty(): audio_queue.get()
     # print(token)
     await websocket.send_text(
-        json.dumps({"sample_rate": 16000, "channel": 1})
+        json.dumps({"sample_rate": 16000, "channel": 1, "character": character.public()})
     )
 
     history_messages = []
     max_message_turns = 5
 
+    def cancel_active_reply(reason: str):
+        """Retire a reply before the next recording enters ASR.
+
+        Keeping the same sockets alive is important: reconnecting them creates
+        a second video-preroll gap.  The monotonic ids make every old TTS/video
+        result harmless instead.
+        """
+        global current_timestamp
+        with timestamp_lock:
+            current_timestamp += 1
+            request_timestamp = current_timestamp
+            global_timestamp.value = current_timestamp
+        with tts_id.get_lock():
+            tts_id.value += 1
+            cancelled_tts_id = tts_id.value
+        drain_queue(audio_queue)
+        drain_queue(data_queue)
+        drain_queue(result_queue)
+        drain_queue(text_queue)
+        drain_queue(playback_audio_queue)
+        with idle_frame_lock:
+            idle_reserved_frames.value = 0
+            idle_sent_unreported_frames.value = 0
+        token_lengths[0] = 0
+        token_lengths[1] = 0
+        print(f"[reply_cancel] reason={reason} tts_id={cancelled_tts_id} timestamp={request_timestamp}")
+        return cancelled_tts_id, request_timestamp
+
     try:
         while True:
             # print("in while true")
             bytes_message = await websocket.receive_bytes()
+            # Barge-in takes effect before ASR.  Previously the old reply kept
+            # producing media for the full ASR duration and raced the new one.
+            _tts_id, req_timestamp = cancel_active_reply("new_user_audio")
             yystart = time.time()
             print(f"received: {datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}")
             # 保存传过来的音频
@@ -511,69 +597,48 @@ async def asr_process(websocket: WebSocket, token: str):
             # print("pycorrector 结果: ", pycorrect_res)
             # ------------------------------------------------------------
 
-            # ------------------------------------------------------------
-            # 不知道这段的作用
-            # 更新全局时间戳
-            with timestamp_lock:
-                current_timestamp += 1
-                req_timestamp = current_timestamp
-                global_timestamp.value = current_timestamp  # 更新共享变量
-                #print(f"新请求开始, 时间戳: {req_timestamp})
-            
             # 重置 TTS 首句标记，准备新一轮对话
             reset_xtts_first_sentence_flag()
 
-            # A new user utterance supersedes the previous answer. Clear all
-            # queued media from the old turn before issuing a new turn_id.
-            drain_queue(audio_queue)
-            drain_queue(data_queue)
-            drain_queue(result_queue)
-            drain_queue(text_queue)
-            drain_queue(playback_audio_queue)
-            # A new utterance must start with the same idle accounting as a
-            # fresh socket.  Clearing only the queues leaves reservations from
-            # an in-flight four-frame idle request behind; the next turn then
-            # falsely believes static frames still occupy its lead budget.
-            with idle_frame_lock:
-                idle_reserved_frames.value = 0
-                idle_sent_unreported_frames.value = 0
-            token_lengths[0] = 0
-            token_lengths[1] = 0
-            # ------------------------------------------------------------
-
             # 判断是否是停止指令
-            stop_list = ["闭嘴", "别说了", "吵", "停"]
-            is_stop = False
-            for stop_sentence in stop_list:
-                if (stop_sentence in bart_res) \
-                    and len(bart_res) < 13:
-                    is_stop = True
-                    break
+            normalized_command = ''.join(
+                ch for ch in bart_res.strip().replace(' ', '')
+                if ch not in '，。！？、,.!?；;：:'
+            )
+            stop_commands = {
+                "停", "停下", "停下来", "暂停", "停止", "可以了",
+                "别说了", "闭嘴",
+            }
+            is_stop = normalized_command in stop_commands
             if is_stop:
-                while not audio_queue.empty():
-                    audio_queue.get()
+                print(f"[reply_cancelled_by_voice] command={normalized_command}")
+                await websocket.send_text(json.dumps({"type": "reply_interrupted"}))
                 continue
 
             # 苏轼大模型生成回答
             try:
                 #print(f"llm开始生成:{datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}")
-                with tts_id.get_lock():
-                    tts_id.value += 1
-                    _tts_id = tts_id.value
-
                 response_audios_path = os.path.join(save_path, "response", "audios", audio_name.split('.')[0])
                 os.makedirs(response_audios_path, exist_ok=True)
 
                 # 调用大模型生成回答（必须await等待完成）
-                await ask_llm_by_stream(
+                memory_candidate = await ask_llm_by_stream(
                     bart_res, 
                     history_messages, 
                     max_message_turns, 
                     _tts_id, 
                     text_queue, 
                     response_audios_path, 
-                    current_timestamp
+                    current_timestamp,
+                    token,
+                    token,
+                    character,
                 )
+                if memory_candidate:
+                    await websocket.send_text(json.dumps({
+                        "type": "memory_candidate",
+                        "memory": memory_candidate,
+                    }, ensure_ascii=False))
             except Exception as e:
                 # 网络请求失败, 还没实现提示
                 print("in moonai: ", e)
@@ -595,7 +660,7 @@ def delete_file(filename):
 
 
 
-def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, playback_audio_queue, tts_id, audio_flag, audio_generation, token_lengths, global_timestamp, idle_reserved_frames, idle_sent_unreported_frames, idle_frame_lock):
+def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, playback_audio_queue, tts_id, tts_streaming_id, audio_flag, audio_generation, token_lengths, global_timestamp, idle_reserved_frames, idle_sent_unreported_frames, idle_frame_lock):
     current_pid = os.getpid()
     print(f"second_uvicorn进程ID: {current_pid}")
     # This is the speaking-video working window, not an idle-frame limit.
@@ -685,32 +750,34 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
         print("=" * 60)
     
         # ==============================================
-        # 预热 Ollama LLM 模型
+        # 预热 LLM 模型
         # ==============================================
         print("=" * 60)
-        print("子进程正在预热 Ollama 模型...")
+        print("子进程正在预热 LLM 模型...")
         print("=" * 60)
         try:
             import requests as sync_requests
+            llm_api_base = os.getenv("LLM_API_BASE", os.getenv("OLLAMA_API_BASE", "http://localhost:18081/v1"))
+            llm_model = os.getenv("LLM_MODEL", os.getenv("OLLAMA_MODEL", "qwen2.5-7b-instruct"))
             start_time = time.time()
             resp = sync_requests.post(
-                "http://localhost:11435/v1/chat/completions",
+                f"{llm_api_base}/chat/completions",
                 json={
-                    "model": "qwen:7b",
+                    "model": llm_model,
                     "messages": [{"role": "user", "content": "预热"}],
                     "stream": False,
                     "keep_alive": "60m",
-                    "max_tokens": 1024
+                    "max_tokens": 32
                 },
                 timeout=30
             )
             if resp.status_code == 200:
                 warmup_time = time.time() - start_time
-                print(f"✓ Ollama 模型预热完成！耗时: {warmup_time:.2f}秒")
+                print(f"✓ LLM 模型预热完成！模型: {llm_model}, 耗时: {warmup_time:.2f}秒")
             else:
-                print(f"⚠ Ollama 预热返回状态码: {resp.status_code}")
+                print(f"⚠ LLM 预热返回状态码: {resp.status_code}")
         except Exception as e:
-            print(f"Ollama预热失败: {e}")
+            print(f"LLM预热失败: {e}")
         print("=" * 60)
     
         # ==============================================
@@ -836,11 +903,11 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
         token_lengths[1] = 0
         stop_event = threading.Event()
         tts_streaming_event = threading.Event()
-        th = threading.Thread(target=put_data_thread, args=(stop_event, video_generation, tts_streaming_event))
+        th = threading.Thread(target=put_data_thread, args=(stop_event, video_generation, tts_streaming_event, tts_streaming_id))
         th.start()
         th2 = threading.Thread(
             target=tts_thread,
-            args=(stop_event, video_generation, tts_streaming_event, tts_init_lock),
+            args=(stop_event, video_generation, tts_streaming_event, tts_streaming_id, tts_init_lock),
         )
         th2.start()
 
@@ -898,6 +965,20 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
                         data.get('is_idle') is True or
                         (isinstance(segment_id, str) and segment_id.startswith('idle:'))
                     )
+                    # Queue draining cannot revoke a Wav2Lip request that was
+                    # already in flight.  Do not let such an old talking frame
+                    # cross a newer reply boundary and block its presentation.
+                    frame_tts_id = data.get('tts_id')
+                    if (
+                        not is_idle_frame and
+                        isinstance(frame_tts_id, (int, np.integer)) and
+                        frame_tts_id < tts_id.value
+                    ):
+                        print(
+                            f"[stale_video_drop] frame_tts_id={frame_tts_id} "
+                            f"active_tts_id={tts_id.value} segment={segment_id}"
+                        )
+                        continue
                     img = data['img']
                     meta = {
                         'tts_id': data.get('tts_id'),
@@ -981,7 +1062,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
             else:
                 print('video session stopped without clearing active queues')
 
-    def put_data_thread(stop_event, video_generation, tts_streaming_event):
+    def put_data_thread(stop_event, video_generation, tts_streaming_event, tts_streaming_id):
         # 创建静音音频
         sample_rate = 16000
         # Idle frames must remain continuous with the next talking frames, but
@@ -1089,6 +1170,8 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
                     # it cannot submit a duplicate idle task in this cycle.
                     idle_next_due_time = current_time + idle_production_interval
                     tts_streaming_event.clear()
+                    if tts_streaming_id.value == marker_tts_id:
+                        tts_streaming_id.value = -1
                     print(
                         f"[turn_end_idle_enqueued] turn={marker_tts_id} "
                         f"segment={segment_id} frames={idle_expected_frames}",
@@ -1203,7 +1286,14 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
                 # response is being prepared, inserting 200 ms filler blocks
                 # into the same FIFO puts artificial silence between real TTS
                 # chunks and makes syllables sound stretched or cut off.
-                if (not tts_streaming_event.is_set() and
+                # A cancel increments tts_id in the audio process before ASR.
+                # If a Fish call is still unwinding, its local Event may remain
+                # set briefly; its owner id is now stale, so idle may resume.
+                active_stream_is_current = (
+                    tts_streaming_event.is_set() and
+                    tts_streaming_id.value == tts_id.value
+                )
+                if (not active_stream_is_current and
                         data_queue.qsize() == 0 and
                         result_queue.qsize() < idle_result_high_water and
                         idle_can_produce):
@@ -1223,7 +1313,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
                             'subtitle': '',
                             'audio_origin': empty_audio,
                             'timestamp': global_timestamp.value,
-                            'sentence_id': 1 if tts_streaming_event.is_set() else 0,
+                            'sentence_id': 1 if active_stream_is_current else 0,
                             'is_idle': True,
                         }
                         print(
@@ -1311,7 +1401,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
 
     #         time.sleep(0.01)
     
-    def tts_thread(stop_event, video_generation, tts_streaming_event, init_lock):
+    def tts_thread(stop_event, video_generation, tts_streaming_event, tts_streaming_id, init_lock):
         MIN_LIPSYNC_AUDIO = 0.15  # 最小时长阈值（秒）
         MIN_LIPSYNC_SAMPLES = int(16000 * MIN_LIPSYNC_AUDIO)
         
@@ -1367,9 +1457,12 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
                         # An empty/failed response has no talking tail to
                         # transition from, so let ordinary idle continue.
                         tts_streaming_event.clear()
+                        if tts_streaming_id.value == marker_tts_id:
+                            tts_streaming_id.value = -1
                     continue
 
                 sentence, _tts_id, response_audios_path, sentence_id, current_timestamp = text_item
+                tts_streaming_id.value = _tts_id
                 # Keep idle filler alive while the first TTS packet is being
                 # prepared.  This event now means real speech audio has been
                 # queued recently, not merely that a TTS job exists.
@@ -1429,8 +1522,8 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
                     min_video_audio_sec = float(os.environ.get("VCF_MIN_VIDEO_AUDIO_SEC", "0.45"))
                     min_video_audio_samples = max(int(16000 * min_video_audio_sec), int(16000 * 0.20))
                     chunk_fade_out_sec = float(os.environ.get("VCF_TTS_CHUNK_FADE_OUT_SEC", "0.0"))
-                    sentence_start_fade_in_sec = float(os.environ.get("VCF_TTS_SENTENCE_START_FADE_IN_SEC", "0.005"))
-                    sentence_tail_fade_out_sec = float(os.environ.get("VCF_TTS_SENTENCE_TAIL_FADE_OUT_SEC", "0.300"))
+                    sentence_start_fade_in_sec = float(os.environ.get("VCF_TTS_SENTENCE_START_FADE_IN_SEC", "0.0"))
+                    sentence_tail_fade_out_sec = float(os.environ.get("VCF_TTS_SENTENCE_TAIL_FADE_OUT_SEC", "0.0"))
                     codec_tail_silence_enabled = os.environ.get(
                         "FISH_S2_CODEC_TAIL_SILENCE", "1"
                     ).lower() in {"1", "true", "yes", "on"}
@@ -1608,6 +1701,9 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
                         if tts_id.value != _tts_id:
                             print("TTS中途中断")
                             tts_interrupted = True
+                            tts_streaming_event.clear()
+                            if tts_streaming_id.value == _tts_id:
+                                tts_streaming_id.value = -1
                             break
                         
                         if fish_chunk_index == 1:
@@ -1638,6 +1734,9 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
                             if tts_id.value != _tts_id:
                                 print("TTS重试中途中断")
                                 retry_interrupted = True
+                                tts_streaming_event.clear()
+                                if tts_streaming_id.value == _tts_id:
+                                    tts_streaming_id.value = -1
                                 break
 
                             # ── 重采样 ──
@@ -1677,6 +1776,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, play
                 time.sleep(0.01)
 
         tts_streaming_event.clear()
+        tts_streaming_id.value = -1
 
 
     uvicorn.run(app=app, host="0.0.0.0", port=port, access_log=False)
@@ -1858,6 +1958,10 @@ if __name__ == "__main__":
     text_queue = Queue()  # 文本队列不设上限，避免 TTS 短时落后时静默丢字
     
     tts_id = Value("i", 0)
+    # Owner of the local TTS streaming Event in the video process.  This lets
+    # the idle producer distinguish a live reply from a cancelled Fish call
+    # that is still returning its final iterator chunk.
+    tts_streaming_id = Value("i", -1)
     audio_flag = Value('i', 1)
     audio_generation = Value('i', 0)
     global_timestamp = Value('i', 0)
@@ -1898,6 +2002,7 @@ if __name__ == "__main__":
                 text_queue, 
                 playback_audio_queue,
                 tts_id,
+                tts_streaming_id,
                 audio_flag,
                 audio_generation,
                 token_lengths,

@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "li_qingzhao",
+  "ready": false,
+  "ui": {
+    "name": "李清照",
+    "title": "易安居士",
+    "description": "待填充声音、待机视频、人设与知识后启用。",
+    "greeting": ""
+  },
+  "runtime": { "legacy_runtime": false, "prompt_file": "persona.md" },
+  "knowledge": { "namespace": "li_qingzhao_v1" },
+  "assets": {
+    "voice_reference": "voice/reference.wav",
+    "idle_video": "video/idle_loop.mp4",
+    "wav2lip_profile": "video/wav2lip_profile.json"
+  }
+}

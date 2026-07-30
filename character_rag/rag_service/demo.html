@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>苏轼 RAG Demo</title>
+  <style>
+    :root { color-scheme: dark; --bg:#08120f; --panel:#10231d; --line:#285044; --ink:#ebf8ef; --muted:#9bb9ad; --accent:#82ffbd; }
+    * { box-sizing:border-box; } body { margin:0; background:radial-gradient(circle at top right,#1c4a3b,transparent 30rem),var(--bg); color:var(--ink); font:15px/1.65 system-ui,"Noto Sans SC",sans-serif; }
+    main { width:min(840px,calc(100% - 32px)); margin:0 auto; padding:48px 0 90px; } h1 { font-size:clamp(28px,6vw,48px); margin:0; letter-spacing:-.05em; } h1 span { color:var(--accent); } .lead { color:var(--muted); margin:12px 0 32px; }
+    section { border:1px solid var(--line); background:rgba(16,35,29,.88); padding:20px; margin:14px 0; border-radius:12px; } label { display:block; color:var(--muted); font-size:12px; margin:12px 0 4px; } input,textarea { width:100%; border:1px solid var(--line); border-radius:8px; color:var(--ink); background:#07100d; padding:11px; font:inherit; } textarea { min-height:90px; resize:vertical; }
+    button { border:1px solid var(--accent); border-radius:8px; color:#05100b; background:var(--accent); padding:10px 15px; font-weight:700; cursor:pointer; margin-top:14px; } button.secondary { background:transparent; color:var(--accent); } button:disabled { opacity:.55; cursor:wait; }
+    .answer { font-size:18px; white-space:pre-wrap; } .meta { color:var(--muted); font-size:13px; } .source { border-left:3px solid var(--accent); padding:9px 12px; margin:10px 0; background:#0b1914; } code { color:#b8ffe2; } .hidden { display:none; }
+  </style>
+</head>
+<body>
+<main>
+  <p class="meta">LOCAL-ONLY / RAG SERVICE DEMO</p>
+  <h1>与<span>苏轼</span>核对一段话</h1>
+  <p class="lead">回答会显示实际召回的资料。偏好记忆只有在你主动点击保存后才会进入长期记忆。</p>
+
+  <section>
+    <label for="user">测试用户 ID（隔离记忆用）</label>
+    <input id="user" value="viewer_001" maxlength="64" />
+    <label for="query">问题</label>
+    <textarea id="query">东坡居士的号从何而来？</textarea>
+    <button id="ask">提问</button>
+  </section>
+
+  <section id="result" class="hidden">
+    <p class="meta" id="route"></p>
+    <div class="answer" id="answer"></div>
+    <p class="meta" id="timing"></p>
+    <div id="candidate"></div>
+  </section>
+
+  <section id="sources" class="hidden">
+    <p class="meta">ACTUAL RETRIEVED SOURCES</p>
+    <div id="source-list"></div>
+  </section>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const sessionId = sessionStorage.getItem('sushi-rag-session') || crypto.randomUUID();
+  sessionStorage.setItem('sushi-rag-session', sessionId);
+  let lastCandidate = null;
+
+  function payload(query) {
+    return { tenant_id:'demo', character_id:'sushi', user_id:$('user').value.trim() || 'viewer_001', session_id:sessionId, query };
+  }
+  function escapeHtml(value) { const node=document.createElement('div'); node.textContent=value; return node.innerHTML; }
+  async function request(url, method, body) {
+    const response = await fetch(url, { method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+    const data = await response.json(); if (!response.ok) throw new Error(data.error || '请求失败'); return data;
+  }
+  async function saveCandidate() {
+    const body = { ...payload(''), memory_type:lastCandidate.memory_type, summary:lastCandidate.summary, entities:lastCandidate.entities, importance:0.7, consent:true };
+    delete body.query; delete body.session_id;
+    const saved = await request('/v1/memories', 'POST', body);
+    $('candidate').innerHTML = `<p class="meta">已主动保存为长期记忆：<code>${escapeHtml(saved.memory_id)}</code></p>`;
+  }
+  function render(data) {
+    $('result').classList.remove('hidden'); $('sources').classList.remove('hidden');
+    $('route').textContent = `route: ${data.route} / generator: ${data.generator}`;
+    $('answer').textContent = data.answer;
+    $('timing').textContent = `检索耗时 ${data.latency_ms.total} ms（knowledge ${data.latency_ms.knowledge} ms；memory ${data.latency_ms.memory} ms）`;
+    $('source-list').innerHTML = data.knowledge.length ? data.knowledge.map(item => `<div class="source"><b>${escapeHtml(item.title)}</b><br><span class="meta">${escapeHtml(item.evidence_level)} 级 · ${escapeHtml(item.source_locator)}</span><br>${escapeHtml(item.text)}</div>`).join('') : '<p class="meta">本轮没有调用史实资料。</p>';
+    lastCandidate = data.memory_candidate;
+    $('candidate').innerHTML = lastCandidate ? `<p class="meta">检测到可保存的偏好候选：</p><div class="source">${escapeHtml(lastCandidate.summary)}</div><button class="secondary" id="save-memory">保存这条记忆</button>` : '';
+    if (lastCandidate) $('save-memory').addEventListener('click', saveCandidate);
+  }
+  $('ask').addEventListener('click', async () => {
+    const button=$('ask'); button.disabled=true; button.textContent='检索中…';
+    try { render(await request('/v1/chat','POST',payload($('query').value.trim()))); }
+    catch (error) { alert(error.message); }
+    finally { button.disabled=false; button.textContent='提问'; }
+  });
+</script>
+</body>
+</html>
