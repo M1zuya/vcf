@@ -79,21 +79,21 @@ async def ask_llm_by_stream(query, history_messages, max_message_turns, _tts_id,
     collected_messages = []
     sentence_id = 1
     last_send_time = time.time()  # 添加超时计时器
-    
+
     flag = 1
-    
+
     async for chunk in ssllm2.chat_with_stream(query, history_messages, max_message_turns):
 
-            
+
         # # 检查时间戳是否过期
         # with timestamp_lock:
         #     if req_timestamp < current_timestamp:
         #         print(f"LLM生成中断: 请求时间戳{req_timestamp}已过期 (当前{current_timestamp})")
         #         return
-            
+
         # chunk 是一个完整的字符串片段，直接添加到收集列表
         collected_messages.append(chunk)
-        
+
         # 检查当前收到的chunk是否是完整句子结束符（流式返回中标点通常单独返回）
         # 如果当前chunk是标点符号，则认为构成完整句子
         if chunk in split_list:
@@ -116,7 +116,7 @@ async def ask_llm_by_stream(query, history_messages, max_message_turns, _tts_id,
                     text_queue.put_nowait(data)
                 except Exception:
                     print(f'[ERROR] text_queue 恢复失败，句子丢失: {sentence}')
-            
+
             # 减少日志频率，只在 DEBUG 模式下打印
             # print(f'加入tts队列：{data[0]}, 时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
             sentence_id += 1
@@ -138,7 +138,7 @@ async def asr_process(websocket: WebSocket, token: str):
     print('---------- audio accept ----------')
     global audio_flag, current_timestamp
     audio_flag.value = 1
-    
+
     # 清空所有队列确保状态重置
     while not audio_queue.empty(): audio_queue.get()
     while not data_queue.empty(): data_queue.get()
@@ -161,9 +161,9 @@ async def asr_process(websocket: WebSocket, token: str):
             print(f"received: {datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}")
             # 保存传过来的音频
             audio_name = (
-                datetime.now().strftime("%Y%m%d%H%M%S") + 
-                token + 
-                randName() + 
+                datetime.now().strftime("%Y%m%d%H%M%S") +
+                token +
+                randName() +
                 ".wav"
             )
             out_file_path = os.path.join(save_path, "audio", audio_name)
@@ -192,7 +192,7 @@ async def asr_process(websocket: WebSocket, token: str):
             except Exception as e:
                 print("出错：", e)
                 continue
-            
+
             yyend = time.time()
             print(f"处理结束: {datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}")
             print(f"音频处理结果:{bart_res}")
@@ -212,7 +212,7 @@ async def asr_process(websocket: WebSocket, token: str):
                 req_timestamp = current_timestamp
                 global_timestamp.value = current_timestamp  # 更新共享变量
                 #print(f"新请求开始, 时间戳: {req_timestamp})
-            
+
             # 重置 TTS 首句标记，准备新一轮对话
             from asr_tts2 import reset_xtts_first_sentence_flag
             reset_xtts_first_sentence_flag()
@@ -247,12 +247,12 @@ async def asr_process(websocket: WebSocket, token: str):
 
                 # 调用大模型生成回答（必须await等待完成）
                 await ask_llm_by_stream(
-                    bart_res, 
-                    history_messages, 
-                    max_message_turns, 
-                    _tts_id, 
-                    text_queue, 
-                    response_audios_path, 
+                    bart_res,
+                    history_messages,
+                    max_message_turns,
+                    _tts_id,
+                    text_queue,
+                    response_audios_path,
                     current_timestamp
                 )
             except Exception as e:
@@ -296,36 +296,37 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
     except Exception as e:
         print(f"ASR预热失败: {e}")
     print("=" * 60)
-    
+
     # ==============================================
-    # 预热 Ollama LLM 模型
+    # 预热本地 vLLM 服务（OpenAI-compatible API）
     # ==============================================
     print("=" * 60)
-    print("子进程正在预热 Ollama 模型...")
+    print("子进程正在预热 vLLM 模型...")
     print("=" * 60)
     try:
         import requests as sync_requests
+        llm_api_base = os.getenv("LLM_API_BASE", "http://127.0.0.1:18082/v1").rstrip("/")
+        llm_model = os.getenv("LLM_MODEL", "qwen3-30b-a3b-instruct-2507-fp8")
         start_time = time.time()
         resp = sync_requests.post(
-            "http://localhost:11435/v1/chat/completions",
+            f"{llm_api_base}/chat/completions",
             json={
-                "model": "qwen:4b",
+                "model": llm_model,
                 "messages": [{"role": "user", "content": "预热"}],
                 "stream": False,
-                "keep_alive": "60m",
-                "max_tokens": 1024
+                "max_tokens": 32,
             },
-            timeout=30
+            timeout=30,
         )
         if resp.status_code == 200:
             warmup_time = time.time() - start_time
-            print(f"✓ Ollama 模型预热完成！耗时: {warmup_time:.2f}秒")
+            print(f"✓ vLLM 模型预热完成！模型: {llm_model}, 耗时: {warmup_time:.2f}秒")
         else:
-            print(f"⚠ Ollama 预热返回状态码: {resp.status_code}")
+            print(f"⚠ vLLM 预热返回状态码: {resp.status_code}")
     except Exception as e:
-        print(f"Ollama预热失败: {e}")
+        print(f"vLLM 预热失败: {e}")
     print("=" * 60)
-    
+
     # ==============================================
     # 在子进程里预热 TTS模型（Fish Speech S2 Pro 流式 + 音色克隆）
     # ==============================================
@@ -340,7 +341,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
             print("✓ 参考音频设置成功！")
         else:
             warmup_tts_for_serve()
-        
+
         # 额外预热：生成一个短音频确保完全加载
         warmup_text = "你好"
         print(f"预热文本: {warmup_text}")
@@ -355,9 +356,9 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
         print(f"{TTS_ENGINE.upper()} TTS预热失败: {e}")
         print("TTS将在首次请求时延迟加载...")
     print("=" * 60)
-    
+
     app = FastAPI()
-    
+
     @app.websocket("/video/{token}")
     async def video_process(websocket: WebSocket, token: str):
         await websocket.accept()
@@ -398,18 +399,18 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                         flag = True
                         #print(f'发送音频到前端: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
                         await websocket.send_bytes(
-                            b'\x02' + 
+                            b'\x02' +
                             base64.b64decode(wavs)
                         )
                     img_bytes = base64.b64decode(img)
                     await websocket.send_bytes(b'\x01' + img_bytes)
-                    
+
                     now_time = time.time()
                     if now_time - last_time < frame_time:
                         time.sleep(frame_time - (now_time - last_time))
                         # print('sleep', frame_time - (now_time - last_time))
                     last_time = time.time()
-                    
+
                     end = time.time()
                     #if flag:
                         #print(f'发送时间{end - start}')
@@ -452,7 +453,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
         last_silence_time = time.time()  # 初始化上次生成静音的时间
 
         # final = 3
-        
+
         while not stop_event.is_set():
             # 检查音频连接状态
             if not audio_flag.value:
@@ -476,12 +477,12 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                     }
                     data_queue.put(data)
                     print(f'音频{_tts_id}_{sentence_id}放入data_queue: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}')
-                    last_silence_time = time.time()  # 更新静音计时器 
+                    last_silence_time = time.time()  # 更新静音计时器
             else:
                 # if final and text_queue.empty() and data_queue.qsize() == 0 and result_queue.qsize() < 25:
                 # print(f"长度: {token_lengths[0]}")
                 # 只有在没有音频、没有文本等待处理时才生成静音
-                if data_queue.qsize() == 0 and result_queue.qsize() < 25 and token_lengths[0] < 25: 
+                if data_queue.qsize() == 0 and result_queue.qsize() < 25 and token_lengths[0] < 25:
                     current_time = time.time()
                     # 只有在没有文本等待处理且TTS队列也为空时才生成静音
                     if current_time - last_silence_time >= 0 and text_queue.empty():
@@ -548,14 +549,14 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
     #                 data_queue.put(data)
     #                 last_real_audio_time = current_time  # 只有放入真实音频才更新
     #                 print(f'音频{_tts_id}_{sentence_id}放入data_queue')
-            
+
     #         else:
     #             # 没有真实音频时，根据「距离上次真实音频的时间」决定是否补静音
     #             time_since_real_audio = current_time - last_real_audio_time
 
     #             # 条件：data_queue 不满 && TTS 队列也不积压 && 距离上次真实音频已过去足够久
     #             # 关键：不依赖 text_queue.empty()，而是看 TTS 是否真的追平了
-    #             if (data_queue.qsize() < 25 
+    #             if (data_queue.qsize() < 25
     #                     and result_queue.qsize() < 25
     #                     and token_lengths[0] < 25
     #                     and time_since_real_audio >= silence_interval):
@@ -572,18 +573,18 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
     #                 print(f'静音放入data_queue (距上次真实音频 {time_since_real_audio:.2f}s)')
 
     #         time.sleep(0.01)
-    
+
     def tts_thread(stop_event):
         MIN_WAV2LIP_AUDIO = 0.15  # 降低阈值，从 0.3 改为 0.15 秒
         MIN_WAV2LIP_SAMPLES = int(16000 * MIN_WAV2LIP_AUDIO)
-        
+
         print("TTS线程初始化...")
         tts_start_time = time.time()
         try:
             #prepare_tts_worker()
             warmup_time = time.time() - tts_start_time
             print(f"{TTS_ENGINE.upper()} TTS初始化完成！耗时: {warmup_time:.2f}秒")
-            
+
             # Fish Speech S2 额外预热：生成一句话确保缓存就绪
             warmup_text = "我是钟离，岩王帝君的契约之约。"
             warmup_start = time.time()
@@ -605,7 +606,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
             if not text_queue.empty():
                 sentence, _tts_id, response_audios_path, sentence_id, current_timestamp = text_queue.get()
                 #print(f'取到{sentence}')
-                
+
                 tts_start_time = time.time()
                 sr = 44100  # Fish Speech S2 codec 默认采样率
                 first_chunk = True
@@ -617,7 +618,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                             first_chunk_time = time.time() - tts_start_time
                             print(f'---------------------{TTS_ENGINE.upper()}首包延迟: {first_chunk_time:.2f}秒 --------------------')
                             first_chunk = False
-                        
+
                         audio_chunk = resample_audio_16k(audio_chunk, sr)
                         sr = 16000
                         # 末尾淡出，避免 chunk 结束时波形截断产生咔嚓音
@@ -629,7 +630,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                             print("TTS中途中断")
                             tts_interrupted = True
                             break
-                        
+
                         chunk_audio_path = os.path.join(response_audios_path, f"{sentence_id}_{chunk_index}.wav")
                         os.makedirs(os.path.dirname(chunk_audio_path), exist_ok=True)
                         wavfile.write(chunk_audio_path, 16000, audio_chunk)
@@ -671,7 +672,7 @@ def second_uvicorn(port, audio_queue, data_queue, result_queue, text_queue, tts_
                     except Exception as retry_e:
                         print(f"TTS重试失败: {retry_e}")
                         continue
-                
+
                 tts_time = time.time() - tts_start_time
                 print(f'---------------------{TTS_ENGINE.upper()}生成时间: {datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]} --------------------')
                 print(f'---------------------{TTS_ENGINE.upper()}生成耗时: {tts_time:.1f} 秒--------------------')
@@ -694,39 +695,39 @@ if __name__ == "__main__":
     data_queue = Queue()
     result_queue = Queue()
     text_queue = Queue(maxsize=20)  # 增大队列，避免 LLM 生成快于 TTS 时丢弃短句导致漏字
-    
+
     tts_id = Value("i", 0)
     audio_flag = Value('i', 1)
     global_timestamp = Value('i', 0)
-    
+
     # asr_online = ASROnlineBase()
     # punc_online = PuncOnlineBase()
     # bart_online = BartOnlineBase()
     # tts_online = TTSSambertOnlineBase()
-    
+
     MAX_TOKENS = 100
     token_lengths = Array('i', MAX_TOKENS)  # 共享数组
     token_lengths[0] = 0
 
     try:
         process = Process(
-            target=inference, 
-            # target=main, 
+            target=inference,
+            # target=main,
             args=(
-                data_queue, 
+                data_queue,
                 result_queue
             )
         )
         process.start()
 
         process_uvi2 = Process(
-            target=second_uvicorn, 
+            target=second_uvicorn,
             args=(
-                port + 1, 
-                audio_queue, 
-                data_queue, 
+                port + 1,
+                audio_queue,
+                data_queue,
                 result_queue,
-                text_queue, 
+                text_queue,
                 tts_id,
                 audio_flag,
                 token_lengths,
@@ -749,4 +750,4 @@ if __name__ == "__main__":
         process.join()
         process_uvi2.terminate()
         process_uvi2.join()
-    
+

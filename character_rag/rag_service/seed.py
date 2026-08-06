@@ -1,20 +1,23 @@
 from __future__ import annotations
 
 from .store import RagStore
+from .sushi_corpus import SUSHI_VERIFIED_KNOWLEDGE
+from .li_bai_corpus import LI_BAI_MANIFEST, LI_BAI_VERIFIED_KNOWLEDGE
+from .li_qingzhao_corpus import LI_QINGZHAO_MANIFEST, LI_QINGZHAO_VERIFIED_KNOWLEDGE
 
 
 SUSHI_MANIFEST = {
     "character_id": "sushi",
     "display_name": "苏轼",
     "era": "北宋",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "style_rules": [
-        "优先用清晰的现代汉语解释。",
-        "必要时只引用短原文，并保留出处标识。",
-        "资料不足时明确说明，不能编造。",
-        "不把后人评论说成自己的亲历或原话。",
+        "只把已审核资料作为史实和作品解释依据。",
+        "资料不足时明确说明不确定，不能编造。",
+        "引用作品或资料时保留出处意识，不伪造原文。",
+        "不把后人评论、传说或阐释说成角色亲历或原话。",
     ],
-    "knowledge_namespaces": ["sushi_canonical"],
+    "knowledge_namespaces": ["sushi_verified_v1"],
     "memory_policy": "opt_in",
 }
 
@@ -198,6 +201,20 @@ def seed_if_empty(store: RagStore) -> None:
     # corpus predates it and is stored under ``sushi``. Keep this mapping in
     # data rather than hard-coding it in the real-time bridge.
     store.set_character_alias("su_shi", "sushi")
-    for chunk in SUSHI_KNOWLEDGE:
+    # The first demo corpus was useful for plumbing validation, but it mixed
+    # answer-writing guidance into the evidence itself. Retire it so all live
+    # retrieval comes from the versioned, auditable corpus below.
+    store.retire_knowledge_namespace("sushi", "sushi_canonical")
+    for chunk in SUSHI_VERIFIED_KNOWLEDGE:
         store.add_knowledge_chunk(chunk)
+    # New character namespaces follow exactly the same isolation model as
+    # Su Shi: knowledge is public per character; user memory remains scoped by
+    # tenant + character + user in RagStore and is never pre-seeded.
+    for manifest, corpus in (
+        (LI_BAI_MANIFEST, LI_BAI_VERIFIED_KNOWLEDGE),
+        (LI_QINGZHAO_MANIFEST, LI_QINGZHAO_VERIFIED_KNOWLEDGE),
+    ):
+        store.upsert_character(manifest)
+        for chunk in corpus:
+            store.add_knowledge_chunk(chunk)
     store.rebuild_search_indexes()

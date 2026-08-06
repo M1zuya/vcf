@@ -23,9 +23,14 @@ class CharacterProfile:
     ready: bool
     legacy_runtime: bool
     prompt_file: Path | None
+    style_examples_file: Path | None
     knowledge_namespace: str
     voice_reference: str | None
+    voice_reference_text: str | None
     idle_video: str | None
+    idle_videos: tuple[str, ...]
+    talk_videos: tuple[str, ...]
+    package_dir: Path
 
     def public(self) -> dict[str, Any]:
         return {
@@ -41,6 +46,28 @@ class CharacterProfile:
         if self.legacy_runtime or self.prompt_file is None or not self.prompt_file.exists():
             return None
         return self.prompt_file.read_text(encoding="utf-8").strip() or None
+
+    def style_examples(self) -> list[dict[str, str]]:
+        if self.style_examples_file is None or not self.style_examples_file.exists():
+            return []
+        raw = json.loads(self.style_examples_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        examples = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            user = str(item.get("user", "")).strip()
+            assistant = str(item.get("assistant", "")).strip()
+            if user and assistant:
+                examples.append({"user": user, "assistant": assistant})
+        return examples
+
+    def asset_path(self, relative_path: str | None) -> Path | None:
+        """Resolve a manifest asset without exposing absolute paths to the UI."""
+        if not relative_path:
+            return None
+        return self.package_dir / relative_path
 
 
 class CharacterRegistry:
@@ -72,9 +99,15 @@ class CharacterRegistry:
                 legacy_runtime=bool(runtime.get("legacy_runtime", False)),
                 prompt_file=(manifest_path.parent / str(runtime["prompt_file"]))
                 if runtime.get("prompt_file") else None,
+                style_examples_file=(manifest_path.parent / str(runtime["style_examples_file"]))
+                if runtime.get("style_examples_file") else None,
                 knowledge_namespace=str(knowledge.get("namespace", character_id)),
                 voice_reference=assets.get("voice_reference"),
+                voice_reference_text=assets.get("voice_reference_text"),
                 idle_video=assets.get("idle_video"),
+                idle_videos=tuple(str(item) for item in assets.get("idle_videos", []) if item),
+                talk_videos=tuple(str(item) for item in assets.get("talk_videos", []) if item),
+                package_dir=manifest_path.parent,
             )
         return profiles
 

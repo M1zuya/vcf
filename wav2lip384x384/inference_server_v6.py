@@ -31,16 +31,18 @@ import base64
 from fastapi.responses import StreamingResponse
 from pathlib import Path
 import json
-from collections import deque
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import copy, threading
+from reference_timeline import ReferencePoolTimeline, ping_pong_items
 
 cv2.setNumThreads(int(os.environ.get('VCF_OPENCV_THREADS', '1')))
 torch.set_num_threads(int(os.environ.get('VCF_TORCH_CPU_THREADS', '4')))
 torch.set_num_interop_threads(1)
 
 WAV2LIP_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = WAV2LIP_ROOT.parent
+CHARACTER_ROOT = PROJECT_ROOT / "characters"
 
 parser = argparse.ArgumentParser(description='Inference code to lip-sync videos in the wild using Wav2Lip models')
 
@@ -131,12 +133,11 @@ ENABLE_IDLE_MOUTH_STABILIZE = os.environ.get('VCF_IDLE_MOUTH_STABILIZE', '0').lo
 ENABLE_IDLE_FIRST_FRAME_CONDITION = os.environ.get(
     'VCF_IDLE_FIRST_FRAME_CONDITION', '0'
 ).lower() in {'1', 'true', 'yes', 'on'}
-# Idle clips are deliberately restricted to the fixed-box route.  The content
-# pipeline now owns asset eligibility: do not silently route a live idle clip
-# back through a dynamic detection box, because that reintroduces the exact
-# detector jitter this mode is meant to remove.
+# Stable idle clips use a per-clip median box.  Clips with material head motion
+# must retain the smoothed dynamic boxes; forcing a median box while the source
+# face moves leaves part of the original face outside the Wav2Lip composite.
 FORCE_FIXED_IDLE_REFERENCE_BOX = os.environ.get(
-    'VCF_FORCE_FIXED_IDLE_REFERENCE_BOX', '1'
+    'VCF_FORCE_FIXED_IDLE_REFERENCE_BOX', '0'
 ).lower() in {'1', 'true', 'yes', 'on'}
 IDLE_FIXED_PREDICTION_CACHE_MAX = max(
     1, int(os.environ.get('VCF_IDLE_FIXED_PREDICTION_CACHE_MAX', '32'))
@@ -224,10 +225,6 @@ num_of_videos = len(inference_videos)
 all_full_frames = []
 all_pre_face_det_results = []
 
-video_frames_queue = deque()
-face_data_queue = deque()
-video_queue_mode = None  # 0: idle/silent footage, 1: talking footage
-max_queue_len = 5  # 最大队列长度（视频序列数量）
 all_video_sequences = []  # 存储所有视频的完整序列（用于快速添加）
 
 # 存储所有视频序列
@@ -238,12 +235,62 @@ all_talking_sequences = []  # 说话序列
 # by the live random pool.
 silent_sequence_names = []
 talking_sequence_names = []
+# Each role owns an immutable preprocessed source pool.  The live Wav2Lip
+# FIFO below is deliberately shared only by the *active* role so frames from
+# different people can never be concatenated in one visual timeline.
+reference_pools = {}
+active_reference_character_id = "su_shi"
+# Silence and speech consume one state-independent role-level source timeline.
+# The audio condition may change Wav2Lip's mouth, but can never select a source
+# folder, reset the cursor, or remove an already-consumed body-motion frame.
+global_reference_timeline = ReferencePoolTimeline(
+    seam_threshold=max(0.0, float(os.environ.get('VCF_REFERENCE_SEAM_THRESHOLD', '2.8')))
+)
+# Mouth compositing is also one continuous timeline. Resetting this state for
+# every 160 ms idle request or TTS chunk creates a visible boundary even when
+# the underlying source frames are consecutive.
+global_mouth_temporal_state = {'prev': None}
 
 # Persist a normalized-face EMA across 200 ms silent requests. This stabilizes
 # only the mouth/moustache region while the original body/head frames keep moving.
 silent_prediction_states = {0: None, 1: None}
 silent_mouth_mask = None
 silent_composed_mouth_state = None
+# Role-specific idle acoustic anchors remain entirely inside Wav2Lip.  The
+# response audio is still the original silent WAV; only the visual mel is
+# replaced.  Cache one 16-step anchor per configured frequency.
+idle_closed_mel_cache = {}
+idle_closed_mel_logged_roles = set()
+
+
+def _get_idle_closed_mel(frequency_hz):
+    frequency_hz = float(frequency_hz)
+    cache_key = round(frequency_hz, 3)
+    cached = idle_closed_mel_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    sample_rate = 16000
+    duration_seconds = 0.42
+    timeline = np.arange(
+        int(round(sample_rate * duration_seconds)), dtype=np.float32
+    ) / float(sample_rate)
+    waveform = np.zeros_like(timeline)
+    for harmonic, gain in ((1, 1.0), (2, 0.50), (3, 0.24)):
+        waveform += gain * np.sin(
+            2.0 * np.pi * frequency_hz * harmonic * timeline
+        )
+    waveform *= np.float32(0.03 / 1.74)
+    mel = audio.melspectrogram(waveform.astype(np.float32))
+    if mel.shape[1] < mel_step_size:
+        mel = np.pad(
+            mel,
+            ((0, 0), (0, mel_step_size - mel.shape[1])),
+            mode='edge',
+        )
+    anchor = mel[:, :mel_step_size].copy()
+    idle_closed_mel_cache[cache_key] = anchor
+    return anchor
 
 # V4 蒙版按尺寸/参数缓存；时序帧状态则由每个 main_generator 请求独立持有。
 _ellipse_mask_cache = {}
@@ -367,7 +414,12 @@ print(
 
 def _load(checkpoint_path):
     if str(device).startswith('cuda'):
-        checkpoint = torch.load(checkpoint_path, weights_only=True)
+        # Checkpoints remember the CUDA index used when they were saved. Map
+        # directly to the configured runtime device so startup does not create
+        # a stray CUDA context on another physical GPU.
+        checkpoint = torch.load(
+            checkpoint_path, weights_only=True, map_location=device
+        )
     else:
         checkpoint = torch.load(checkpoint_path,
                                 map_location=lambda storage, loc: storage)
@@ -407,7 +459,7 @@ FIXED_REFERENCE_FACE_BOX = os.environ.get(
 # A 4% face-width shift is already several pixels in the 384 model input and
 # is visually a real head movement rather than detector noise.
 FIXED_REFERENCE_BOX_MAX_CENTER_DRIFT_RATIO = float(
-    os.environ.get('VCF_FIXED_REFERENCE_BOX_MAX_CENTER_DRIFT_RATIO', '0.04')
+    os.environ.get('VCF_FIXED_REFERENCE_BOX_MAX_CENTER_DRIFT_RATIO', '0.03')
 )
 FIXED_REFERENCE_BOX_MAX_SIZE_DRIFT_RATIO = float(
     os.environ.get('VCF_FIXED_REFERENCE_BOX_MAX_SIZE_DRIFT_RATIO', '0.05')
@@ -624,8 +676,22 @@ def _probe_video_timing(video_path):
         return [], 0.0, 0.0
 
 
-def init(face_path, fixed_reference_box=None, force_fixed_reference_box=False):
+def init(
+    face_path,
+    fixed_reference_box=None,
+    force_fixed_reference_box=False,
+    resize_factor=None,
+):
     args.face = face_path
+    effective_resize_factor = (
+        float(args.resize_factor)
+        if resize_factor is None
+        else float(resize_factor)
+    )
+    if not np.isfinite(effective_resize_factor) or effective_resize_factor < 1.0:
+        raise ValueError(
+            f'Invalid resize factor for {face_path}: {effective_resize_factor}'
+        )
     if not os.path.isfile(args.face):
         raise ValueError('--face argument must be a valid path to video/image file')
 
@@ -648,9 +714,9 @@ def init(face_path, fixed_reference_box=None, force_fixed_reference_box=False):
                 video_stream.release()
                 break
 
-            if args.resize_factor > 1:
-                target_width = max(1, int(round(frame.shape[1] / args.resize_factor)))
-                target_height = max(1, int(round(frame.shape[0] / args.resize_factor)))
+            if effective_resize_factor > 1:
+                target_width = max(1, int(round(frame.shape[1] / effective_resize_factor)))
+                target_height = max(1, int(round(frame.shape[0] / effective_resize_factor)))
                 frame = cv2.resize(
                     frame,
                     (target_width, target_height),
@@ -697,9 +763,10 @@ def init(face_path, fixed_reference_box=None, force_fixed_reference_box=False):
         full_frames = [full_frames[int(index)] for index in source_indices]
 
         fps = OUTPUT_FPS
-        reverse_frames = full_frames[::-1]  # ????
-        # ????????????
-        full_frames = full_frames + reverse_frames
+        # Build one endpoint-safe forward/reverse cycle. Repeating
+        # [0..N-1,N-2..1] makes both turnarounds frame-adjacent; duplicating
+        # endpoints would create a visible 40 ms hold every cycle.
+        full_frames = ping_pong_items(full_frames)
         print(
             f'Resampled reference timeline: {source_frame_count} source -> '
             f'{target_count} forward at {fps:.1f}fps; '
@@ -742,88 +809,105 @@ def init(face_path, fixed_reference_box=None, force_fixed_reference_box=False):
     return full_frames, fps, pre_face_det_results
 
 
-def add_video_sequence_to_queue(sentence_id=0):
-    """随机选择一个视频序列添加到队列"""
-    global video_frames_queue, face_data_queue
-    
-    # 清理队列（如果超过最大长度）
-    while len(video_frames_queue) >= max_queue_len:
-        video_frames_queue.popleft()
-        face_data_queue.popleft()
-
-    # 根据音频类型选择视频序列
-    if sentence_id == 0:
-        # 静音时使用待机动作序列
-        if not all_silent_sequences:
-            print("Warning: No silent sequences available!")
-            return
-        idx = random.randint(0, len(all_silent_sequences) - 1)
-        full_frames_seq, face_data_seq = all_silent_sequences[idx]
-        source_name = silent_sequence_names[idx]
-    else:
-        # 有声音时使用说话动作序列
-        if not all_talking_sequences:
-            print("Warning: No talking sequences available! Using silent sequences instead.")
-            if not all_silent_sequences:
-                return
-            idx = random.randint(0, len(all_silent_sequences) - 1)
-            full_frames_seq, face_data_seq = all_silent_sequences[idx]
-            source_name = silent_sequence_names[idx]
-        else:
-            idx = random.randint(0, len(all_talking_sequences) - 1)
-            full_frames_seq, face_data_seq = all_talking_sequences[idx]
-            source_name = talking_sequence_names[idx]
-        
-    # 添加到队列
-    # Copy only the sequence containers here.  Deep-copying a complete 960p
-    # clip (and every precomputed face crop) blocks the first talking request
-    # for several seconds.  Individual output frames are copied when consumed,
-    # so the cached reference footage remains immutable.
-    video_frames_queue.append(list(full_frames_seq))
-    face_data_queue.append(list(face_data_seq))
+def _store_reference_pool(
+    character_id,
+    silent_sequences,
+    silent_names,
+    talking_sequences,
+    talking_names,
+    face_compositor="legacy_full_face",
+    idle_closed_mel_hz=0.0,
+):
+    """Keep decoded reference data immutable and ready for role switching."""
+    # Keep every configured entry, including duplicates.  The idle/reference
+    # folder is the canonical body-motion stream for both silence and speech;
+    # Wav2Lip, not a second source-video pool, supplies the mouth articulation.
+    reference_pools[character_id] = {
+        "silent_sequences": list(silent_sequences),
+        "silent_names": list(silent_names),
+        "talking_sequences": list(talking_sequences),
+        "talking_names": list(talking_names),
+        "face_compositor": face_compositor,
+        "idle_closed_mel_hz": float(idle_closed_mel_hz),
+    }
     print(
-        f"[reference_selected] mode={'idle' if sentence_id == 0 else 'talk'} "
-        f"index={idx} file={source_name} frames={len(full_frames_seq)}",
+        f"[role_pool_ready] role={character_id} idle={len(silent_sequences)} "
+        f"talk={len(talking_sequences)} idle_closed_mel_hz={float(idle_closed_mel_hz):g}",
         flush=True,
     )
 
 
-def get_frames_from_queue(num_frames, sentence_id):
-    """Old vcf frame queue behavior: consume the current sequence directly."""
-    global video_frames_queue, face_data_queue
+def _activate_reference_pool(character_id: str):
+    """Atomically move the single Wav2Lip FIFO to one role's source pool.
 
-    collected_frames = []
-    collected_face_data = []
-    # One entry per returned frame: the immutable first face crop of the
-    # selected source clip. It is used only when the actual input audio is
-    # silent; voiced output always uses each current dynamic face condition.
-    collected_sequence_anchor_data = []
-    remaining = num_frames
+    This is called on the service's serial inference executor.  Clearing the
+    previous FIFO is correct when the user changes character: source frames
+    must not transition from one person's face to another person's face.
+    """
+    global all_silent_sequences, all_talking_sequences
+    global silent_sequence_names, talking_sequence_names
+    global active_reference_character_id
+    global silent_composed_mouth_state
+    global global_mouth_temporal_state
 
-    while remaining > 0:
-        if not video_frames_queue:
-            add_video_sequence_to_queue(sentence_id)
+    resolved = character_id if character_id in reference_pools else "su_shi"
+    if resolved == active_reference_character_id and global_reference_timeline.ready:
+        return
+    pool = reference_pools[resolved]
+    all_silent_sequences = pool["silent_sequences"]
+    all_talking_sequences = pool["talking_sequences"]
+    silent_sequence_names = pool["silent_names"]
+    talking_sequence_names = pool["talking_names"]
+    silent_prediction_states[0] = None
+    silent_prediction_states[1] = None
+    silent_composed_mouth_state = None
+    global_mouth_temporal_state = {'prev': None}
+    active_reference_character_id = resolved
+    unified_sequences = pool["silent_sequences"] or pool["talking_sequences"]
+    unified_names = pool["silent_names"] or pool["talking_names"]
+    global_reference_timeline.configure(resolved, unified_sequences, unified_names)
+    selected, start, seam_score = global_reference_timeline.prime()
+    print(
+        f"[role_pool_active] role={resolved} selected={selected} "
+        f"asset={global_reference_timeline.asset_name} "
+        f"start={start} frames={len(global_reference_timeline.frames)} "
+        f"seam_threshold={global_reference_timeline.seam_threshold:.3f}",
+        flush=True,
+    )
 
-        current_frames = video_frames_queue[0]
-        current_face_data = face_data_queue[0]
-        sequence_anchor = current_face_data[0]
 
-        if len(current_frames) <= remaining:
-            collected_frames.extend(frame.copy() for frame in current_frames)
-            collected_face_data.extend(current_face_data)
-            collected_sequence_anchor_data.extend([sequence_anchor] * len(current_frames))
-            remaining -= len(current_frames)
-            video_frames_queue.popleft()
-            face_data_queue.popleft()
-        else:
-            collected_frames.extend(frame.copy() for frame in current_frames[:remaining])
-            collected_face_data.extend(current_face_data[:remaining])
-            collected_sequence_anchor_data.extend([sequence_anchor] * remaining)
-            video_frames_queue[0] = current_frames[remaining:]
-            face_data_queue[0] = current_face_data[remaining:]
-            remaining = 0
-
-    return collected_frames, collected_face_data, collected_sequence_anchor_data
+def get_frames_from_queue(num_frames, sentence_id, tts_id=None):
+    """Consume exactly the next frames from the single global source stream."""
+    items = global_reference_timeline.take(num_frames)
+    indices = [item[3] for item in items]
+    if indices:
+        assets = []
+        for item in items:
+            if not assets or assets[-1] != item[4]:
+                assets.append(item[4])
+        print(
+            f"[reference_slice] tts_id={tts_id} role={active_reference_character_id} "
+            f"asset={'->'.join(assets)} "
+            f"audio_mode={'idle' if sentence_id == 0 else 'speech'} "
+            f"start={indices[0]} end={indices[-1]} count={len(indices)} "
+            f"next={global_reference_timeline.cursor} "
+            f"source_seq={items[0][6]}..{items[-1][6]} "
+            f"seam_switches={sum(1 for item in items if item[5])}",
+            flush=True,
+        )
+    return (
+        [item[0].copy() for item in items],
+        [item[1] for item in items],
+        [item[2] for item in items],
+        [
+            {
+                "source_seq": item[6],
+                "source_asset": item[4],
+                "source_index": item[3],
+            }
+            for item in items
+        ],
+    )
 
 # ============================================================
 # V4: 高清原帧保底 + 嘴部 ROI 时序稳定/牙齿增强
@@ -992,6 +1076,37 @@ def postprocess_hd_mouth_roi(pred_384, frame, coords, temporal_state):
     return frame
 
 
+def postprocess_balanced_mouth_roi(pred_384, frame, coords):
+    """Preserve a small source face while replacing the complete lip area."""
+    y1, y2, x1, x2 = [int(value) for value in coords]
+    frame_h, frame_w = frame.shape[:2]
+    y1, y2 = max(0, y1), min(frame_h, y2)
+    x1, x2 = max(0, x1), min(frame_w, x2)
+    height, width = y2 - y1, x2 - x1
+    if height < 8 or width < 8:
+        return frame
+
+    original = frame[y1:y2, x1:x2].astype(np.float32)
+    generated = cv2.resize(
+        np.clip(pred_384, 0, 255).astype(np.uint8),
+        (width, height),
+        interpolation=cv2.INTER_LANCZOS4,
+    ).astype(np.float32)
+    alpha = _soft_ellipse_mask(height, width, 0.54, 0.87, 0.66, 0.23)
+    generated = _color_match_boundary(generated, original, alpha)
+
+    source_blur = cv2.GaussianBlur(original, (0, 0), 1.0)
+    source_detail = original - source_blur
+    inner_mouth = _soft_ellipse_mask(height, width, 0.61, 0.84, 0.50, 0.20)
+    detail_weight = alpha * (1.0 - inner_mouth) * 0.55
+    generated = np.clip(
+        generated + source_detail * detail_weight[..., None], 0, 255
+    )
+    blended = generated * alpha[..., None] + original * (1.0 - alpha[..., None])
+    frame[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
+    return frame
+
+
 def postprocess_legacy_full_face(pred_384, frame, coords):
     """Old vcf full-face compositing path."""
     y1, y2, x1, x2 = [int(v) for v in coords]
@@ -1093,6 +1208,12 @@ def _encode_jpeg_b64(frame):
 
 def _compose_and_encode_full_face(item):
     composed = _compose_full_face(item)
+    return _encode_jpeg_b64(composed)
+
+
+def _compose_and_encode_balanced_mouth(item):
+    prediction, frame, coords = item
+    composed = postprocess_balanced_mouth_roi(prediction, frame, coords)
     return _encode_jpeg_b64(composed)
 
 
@@ -1289,9 +1410,17 @@ def _cached_idle_fixed_predictions(model, img_batch, mel_batch):
     return np.stack([resolved[key] for key in keys], axis=0)
 
 
-def main_generator(model, audio_path, tts_id, sentence_id):
+def main_generator(
+    model,
+    audio_path,
+    tts_id,
+    sentence_id,
+    character_id="su_shi",
+    frame_count=None,
+):
     global silent_composed_mouth_state
     tt_start = time.time()
+    _activate_reference_pool(character_id)
     
     if not audio_path.endswith('.wav'):
         temp_audio_path = str(WAV2LIP_ROOT / 'temp' / 'temp.wav')
@@ -1323,9 +1452,16 @@ def main_generator(model, audio_path, tts_id, sentence_id):
     audio_duration = len(wav) / 16000.0
     target_fps = OUTPUT_FPS
     # 计算需要的视频帧数
-    num_frames = int(round(audio_duration * target_fps))
+    natural_frame_count = int(round(audio_duration * target_fps))
+    num_frames = natural_frame_count if frame_count is None else int(frame_count)
     num_frames = max(num_frames, 1)  # 至少1帧
     print(f"音频时长: {audio_duration:.3f}s, 目标帧数: {num_frames}")
+    if frame_count is not None and num_frames != natural_frame_count:
+        print(
+            f"[audio_clock_frame_budget] natural={natural_frame_count} "
+            f"allocated={num_frames} duration={audio_duration:.6f}s",
+            flush=True,
+        )
 
     mel_chunks = []
     mel_idx_multiplier = 80.0 / target_fps  # 80是mel步长，和wav2lip的原始参数一致
@@ -1342,14 +1478,36 @@ def main_generator(model, audio_path, tts_id, sentence_id):
     if is_silent_audio and mel_chunks:
         fixed_silence_mel = mel_chunks[0].copy()
         mel_chunks = [fixed_silence_mel for _ in mel_chunks]
+
+    idle_closed_mel_hz = float(
+        reference_pools.get(active_reference_character_id, {}).get(
+            "idle_closed_mel_hz", 0.0
+        )
+    )
+    if (
+        is_silent_audio
+        and sentence_id == 0
+        and mel_chunks
+        and idle_closed_mel_hz > 0.0
+    ):
+        closed_mel = _get_idle_closed_mel(idle_closed_mel_hz)
+        mel_chunks = [closed_mel.copy() for _ in mel_chunks]
+        if active_reference_character_id not in idle_closed_mel_logged_roles:
+            print(
+                f"[idle_closed_mel] role={active_reference_character_id} "
+                f"frequency_hz={idle_closed_mel_hz:g} "
+                "playback_audio=original_silence",
+                flush=True,
+            )
+            idle_closed_mel_logged_roles.add(active_reference_character_id)
     
     print(f"生成视频帧数: {len(mel_chunks)}")
     
-    # sentence_id=0 selects idle footage. A non-zero silent filler deliberately
-    # remains on talking footage while TTS prepares its next voiced chunk.
-    # Both kinds of truly silent audio use the selected clip's first stable face
-    # as the Wav2Lip condition while retaining each current frame's paste box.
-    full_frames, pre_face_det_results, sequence_anchor_face_data = get_frames_from_queue(num_frames, sentence_id)
+    # sentence_id changes only the acoustic/mouth condition.  Body/head motion
+    # always advances through the same role-level source-frame FIFO.
+    full_frames, pre_face_det_results, sequence_anchor_face_data, reference_metadata = get_frames_from_queue(
+        num_frames, sentence_id, tts_id
+    )
 
     first_chunk = True
 
@@ -1374,8 +1532,10 @@ def main_generator(model, audio_path, tts_id, sentence_id):
         ),
     )
 
-    # 每个流请求独立维护上一帧嘴部，避免并发请求之间串帧。
-    temporal_state = {'prev': None}
+    # The inference executor is serial, so one role-level mouth state can cross
+    # idle/TTS request boundaries without races or cross-character leakage.
+    temporal_state = global_mouth_temporal_state
+    produced_frames = 0
     for i, (img_batch, mel_batch, frames, coords) in enumerate(gen):
         # The lab's stable result comes from one Wav2Lip prediction for an
         # unchanged silent condition.  Production idle now uses that exact
@@ -1391,7 +1551,14 @@ def main_generator(model, audio_path, tts_id, sentence_id):
             silent_prediction_states[1] = None
             silent_composed_mouth_state = None
 
-        if args.legacy_full_face:
+        face_compositor = reference_pools.get(
+            active_reference_character_id, {}
+        ).get("face_compositor", "legacy_full_face")
+        if face_compositor == "balanced_mouth_roi":
+            encoded_frames = postprocess_executor.map(
+                _compose_and_encode_balanced_mouth, zip(pred, frames, coords)
+            )
+        elif args.legacy_full_face:
             # Temporary production fallback: a single normal Wav2Lip full-face
             # composite.  Do not paste an independently transformed mouth onto
             # the raw source frame; that geometry can never remain pixel-aligned
@@ -1409,13 +1576,22 @@ def main_generator(model, audio_path, tts_id, sentence_id):
                 encoded_frames.append(base64.b64encode(buffer).decode('utf-8'))
 
         for img_b64 in encoded_frames:
+            if produced_frames >= len(reference_metadata):
+                raise RuntimeError("Wav2Lip produced more frames than the source timeline allocated")
+            source_meta = reference_metadata[produced_frames]
             response_data = {
                 "tts_id": tts_id,
                 "img": img_b64,
-                "wavs": audio_b64 if first_chunk else None
+                "wavs": audio_b64 if first_chunk else None,
+                **source_meta,
             }
             first_chunk = False
+            produced_frames += 1
             yield json.dumps(response_data) + "\n"
+    if produced_frames != num_frames:
+        raise RuntimeError(
+            f"Wav2Lip frame-count mismatch: allocated={num_frames} produced={produced_frames}"
+        )
     tt_end = time.time()
     print((tt_end-tt_start) * 1000)
 
@@ -1448,7 +1624,13 @@ app.add_middleware(
 
 
 @app.get("/generate_stream")
-async def generate_stream(audio_url: str, tts_id: int, sentence_id: int):
+async def generate_stream(
+    audio_url: str,
+    tts_id: int,
+    sentence_id: int,
+    character_id: str = "su_shi",
+    frame_count: int = None,
+):
     global full_frames, pre_face_det_results
     
     decoded_path = urllib.parse.unquote(audio_url)
@@ -1474,6 +1656,8 @@ async def generate_stream(audio_url: str, tts_id: int, sentence_id: int):
                     audio_path=decoded_path,
                     tts_id=tts_id,
                     sentence_id=sentence_id,
+                    character_id=character_id,
+                    frame_count=frame_count,
                 ):
                     asyncio.run_coroutine_threadsafe(
                         output_queue.put(chunk), loop
@@ -1508,11 +1692,134 @@ async def generate_stream(audio_url: str, tts_id: int, sentence_id: int):
     )
 
 
+def _load_role_reference_pool(manifest_path: Path):
+    """Preload an enabled character package without changing the live pool."""
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        character_id = str(manifest.get("id", ""))
+        if not character_id or character_id == "su_shi" or not manifest.get("ready", False):
+            return
+        assets = manifest.get("assets", {})
+        role_dir = manifest_path.parent
+        idle_rel = assets.get("idle_videos") or ([assets.get("idle_video")] if assets.get("idle_video") else [])
+        talk_rel = assets.get("talk_videos") or idle_rel
+        idle_paths = [str(role_dir / item) for item in idle_rel if item and (role_dir / item).is_file()]
+        talk_paths = [str(role_dir / item) for item in talk_rel if item and (role_dir / item).is_file()]
+        if not idle_paths:
+            print(f"[role_pool_skip] role={character_id} reason=no_valid_idle_assets", flush=True)
+            return
+        if not talk_paths:
+            talk_paths = idle_paths
+
+        role_resize_factor = float(
+            assets.get("video_resize_factor", args.resize_factor)
+        )
+        if not np.isfinite(role_resize_factor) or role_resize_factor < 1.0:
+            raise ValueError(
+                f"invalid video_resize_factor={role_resize_factor} for {character_id}"
+            )
+        idle_fixed_box = bool(assets.get("idle_fixed_box", True))
+        talk_fixed_box = bool(assets.get("talk_fixed_box", False))
+        idle_closed_mel_hz = float(assets.get("idle_closed_mel_hz", 0.0))
+        if not np.isfinite(idle_closed_mel_hz) or idle_closed_mel_hz < 0.0 or idle_closed_mel_hz > 400.0:
+            raise ValueError(
+                f"invalid idle_closed_mel_hz={idle_closed_mel_hz} for {character_id}"
+            )
+        face_compositor = str(
+            assets.get("face_compositor", "legacy_full_face")
+        ).strip()
+        if face_compositor not in {"legacy_full_face", "balanced_mouth_roi"}:
+            raise ValueError(
+                f"unsupported face_compositor={face_compositor!r} for {character_id}"
+            )
+        print(
+            f"[role_video_profile] role={character_id} "
+            f"resize_factor={role_resize_factor:g} "
+            f"idle_fixed_box={idle_fixed_box} "
+            f"talk_fixed_box={talk_fixed_box} "
+            f"face_compositor={face_compositor} "
+            f"idle_closed_mel_hz={idle_closed_mel_hz:g}",
+            flush=True,
+        )
+
+        # Duplicate files are intentional sampling weights. Keep every path and
+        # name in the pool, but share immutable decoded frames/detections for
+        # byte-identical media with the same processing profile. This avoids
+        # multiplying startup time and RAM when one clip has many weighted
+        # copies, without changing its probability of being selected.
+        precomputed_by_content = {}
+
+        def load_role_sequence(face_path, fixed_reference_box, force_fixed):
+            digest = hashlib.sha256()
+            with open(face_path, "rb") as source_file:
+                for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            cache_key = (
+                digest.hexdigest(),
+                role_resize_factor,
+                bool(fixed_reference_box),
+                bool(force_fixed),
+            )
+            cached = precomputed_by_content.get(cache_key)
+            if cached is not None:
+                frames, face_data, source_name = cached
+                print(
+                    f"[role_precompute_reuse] role={character_id} "
+                    f"source={source_name} alias={os.path.basename(face_path)}",
+                    flush=True,
+                )
+                return frames, face_data
+            frames, _fps, face_data = init(
+                face_path=face_path,
+                fixed_reference_box=fixed_reference_box,
+                force_fixed_reference_box=force_fixed,
+                resize_factor=role_resize_factor,
+            )
+            precomputed_by_content[cache_key] = (
+                frames, face_data, os.path.basename(face_path)
+            )
+            return frames, face_data
+
+        role_idle_sequences, role_idle_names = [], []
+        for face_path in idle_paths:
+            frames, face_data = load_role_sequence(
+                face_path,
+                idle_fixed_box,
+                idle_fixed_box and FORCE_FIXED_IDLE_REFERENCE_BOX,
+            )
+            role_idle_sequences.append((frames, face_data))
+            role_idle_names.append(os.path.basename(face_path))
+
+        # These temporary talking assets are the same stable portraits as the
+        # idle assets. Fixed coordinates are therefore required for the same
+        # reason as idle: dynamic detector jitter would otherwise be visible
+        # in spoken output even though the source face itself is stationary.
+        role_talking_sequences, role_talking_names = [], []
+        for face_path in talk_paths:
+            frames, face_data = load_role_sequence(
+                face_path,
+                talk_fixed_box,
+                talk_fixed_box,
+            )
+            role_talking_sequences.append((frames, face_data))
+            role_talking_names.append(os.path.basename(face_path))
+        _store_reference_pool(
+            character_id,
+            role_idle_sequences,
+            role_idle_names,
+            role_talking_sequences,
+            role_talking_names,
+            face_compositor=face_compositor,
+            idle_closed_mel_hz=idle_closed_mel_hz,
+        )
+    except Exception as exc:
+        print(f"[role_pool_error] manifest={manifest_path} error={exc}", flush=True)
+
+
 @app.on_event("startup")
 async def startup_event():
     global model, full_frames, fps, all_silent_sequences, all_talking_sequences
     global silent_sequence_names, talking_sequence_names
-    global video_queue_mode
     
     print("in wav2lip process")
     model = load_model(args.checkpoint_path)
@@ -1575,7 +1882,25 @@ async def startup_event():
         except Exception as e:
             print(f"Error loading talking video {face_path}: {e}")
 
-    print(f"Loaded {len(all_silent_sequences)} silent sequences and {len(all_talking_sequences)} talking sequences")
+    _store_reference_pool(
+        "su_shi",
+        all_silent_sequences,
+        silent_sequence_names,
+        all_talking_sequences,
+        talking_sequence_names,
+    )
+    for manifest_path in sorted(CHARACTER_ROOT.glob("*/manifest.json")):
+        _load_role_reference_pool(manifest_path)
+
+    # Prime the idle folder. The mode-aware timeline later rotates through the
+    # complete configured idle/talk pools at ping-pong cycle boundaries.
+    _activate_reference_pool("su_shi")
+
+    print(
+        f"Loaded Su Shi pool: {len(all_silent_sequences)} silent sequences and "
+        f"{len(all_talking_sequences)} talking sequences; "
+        f"enabled_role_pools={sorted(reference_pools)}"
+    )
 
     # cuDNN's algorithm cache is thread-local on this host.  Therefore every
     # real-shape warmup must run on the same persistent executor thread that
@@ -1641,17 +1966,10 @@ async def startup_event():
             flush=True,
         )
 
-        # Warmup deliberately consumes talking reference frames. Do not expose
-        # that partial cycle to the first browser session: reset at the exact
-        # initial-frame boundary before seeding the real idle loop.
-        video_frames_queue.clear()
-        face_data_queue.clear()
-        video_queue_mode = None
-    
-    # 初始化队列（添加2个视频序列）
-    for _ in range(2):
-        add_video_sequence_to_queue()
-    video_queue_mode = 0
+        # Warmup deliberately consumes reference frames. Do not expose that
+        # partial cycle to the first browser session.
+        global_reference_timeline.restart()
+        global_mouth_temporal_state['prev'] = None
     
     print('inference at device {}'.format(next(model.parameters()).device))
 

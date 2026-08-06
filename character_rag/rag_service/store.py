@@ -3,13 +3,18 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+import os
 import re
 import sqlite3
+import threading
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .embeddings import LocalBgeEmbeddings
 
 
 def utc_now() -> str:
@@ -28,8 +33,11 @@ class RagStore:
     added later without changing the API or the memory access rules.
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, embedding_backend: Any | None = None) -> None:
         self.path = str(path)
+        self.embedding_backend = embedding_backend or LocalBgeEmbeddings()
+        self._embedding_cache: dict[tuple[str, str], list[float]] = {}
+        self._embedding_cache_lock = threading.Lock()
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.initialize()
 
@@ -143,6 +151,11 @@ class RagStore:
                 db.execute("ALTER TABLE user_memories ADD COLUMN last_accessed_at TEXT")
             if "access_count" not in columns:
                 db.execute("ALTER TABLE user_memories ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0")
+            session_columns = {row["name"] for row in db.execute("PRAGMA table_info(conversation_states)")}
+            if "rolling_summary" not in session_columns:
+                db.execute("ALTER TABLE conversation_states ADD COLUMN rolling_summary TEXT NOT NULL DEFAULT ''")
+            if "summary_updated_at" not in session_columns:
+                db.execute("ALTER TABLE conversation_states ADD COLUMN summary_updated_at TEXT")
 
     def upsert_character(self, manifest: dict[str, Any]) -> None:
         required = {"character_id", "display_name", "version"}
@@ -250,6 +263,22 @@ class RagStore:
             )
         return chunk_id
 
+    def retire_knowledge_namespace(self, character_id: str, namespace: str) -> int:
+        """Remove an imported corpus version from retrieval without deleting it."""
+        with self.session() as db:
+            rows = db.execute(
+                "SELECT chunk_id FROM knowledge_chunks WHERE character_id = ? AND namespace = ? AND status = 'published'",
+                (character_id, namespace),
+            ).fetchall()
+            if not rows:
+                return 0
+            db.execute(
+                "UPDATE knowledge_chunks SET status = 'archived' WHERE character_id = ? AND namespace = ?",
+                (character_id, namespace),
+            )
+            db.executemany("DELETE FROM knowledge_fts WHERE chunk_id = ?", [(row["chunk_id"],) for row in rows])
+        return len(rows)
+
     @staticmethod
     def _terms(query: str) -> list[str]:
         # Chinese text is not whitespace-delimited. This baseline uses complete
@@ -292,42 +321,193 @@ class RagStore:
     def _normalized_summary(value: str) -> str:
         return "".join(value.lower().split())
 
-    def search_knowledge(self, character_id: str, query: str, limit: int = 6) -> list[dict[str, Any]]:
-        character_id = self.resolve_knowledge_character_id(character_id)
-        terms = self._terms(query)
+    @staticmethod
+    def _retrieval_tokens(value: str) -> list[str]:
+        """Tokenize mixed Chinese/ASCII text for a dependency-free BM25 arm."""
+        normalized = value.lower().replace("臺", "台")
+        tokens = re.findall(r"[a-z0-9]+", normalized)
+        cjk_stop = set("的了呢吗啊呀么你我他她它是在和与及又也都很把被为于从到去来这那什么怎么为何如何说说一下")
+        for sequence in re.findall(r"[\u4e00-\u9fff]+", normalized):
+            for size in (2, 3, 4):
+                tokens.extend(
+                    sequence[start:start + size]
+                    for start in range(len(sequence) - size + 1)
+                    if not all(char in cjk_stop for char in sequence[start:start + size])
+                )
+        return tokens
+
+    @staticmethod
+    def _contextual_passage(character: dict[str, Any] | None, item: dict[str, Any]) -> str:
+        """Restore document-level context before lexical/vector indexing."""
+        display_name = character.get("display_name", item["character_id"]) if character else item["character_id"]
+        topics = item.get("topics", [])
+        period = item.get("period") or "未标注"
+        return (
+            f"人物：{display_name}。资料标题：{item['title']}。时期：{period}。"
+            f"主题：{'、'.join(topics)}。关键词：{item.get('keywords', '')}。正文：{item['text']}"
+        )
+
+    @staticmethod
+    def _bm25_scores(query: str, passages: list[str]) -> list[float]:
+        query_terms = RagStore._retrieval_tokens(query)
+        if not query_terms or not passages:
+            return [0.0] * len(passages)
+        documents = [Counter(RagStore._retrieval_tokens(text)) for text in passages]
+        lengths = [sum(document.values()) for document in documents]
+        average_length = sum(lengths) / len(lengths) if lengths else 1.0
+        document_frequency = Counter()
+        for document in documents:
+            document_frequency.update(document.keys())
+        scores: list[float] = []
+        k1, b = 1.35, 0.72
+        for document, length in zip(documents, lengths):
+            score = 0.0
+            for term in set(query_terms):
+                frequency = document.get(term, 0)
+                if not frequency:
+                    continue
+                inverse_frequency = math.log(1 + (len(documents) - document_frequency[term] + 0.5) / (document_frequency[term] + 0.5))
+                denominator = frequency + k1 * (1 - b + b * length / max(1.0, average_length))
+                score += inverse_frequency * frequency * (k1 + 1) / denominator
+            scores.append(score)
+        return scores
+
+    def _semantic_scores(self, query: str, items: list[dict[str, Any]], passages: list[str]) -> list[float] | None:
+        backend = self.embedding_backend
+        if not getattr(backend, "available", False):
+            return None
+        model_name = str(getattr(backend, "model_name", "embedding"))
+        try:
+            missing_indexes: list[int] = []
+            vectors: list[list[float] | None] = []
+            with self._embedding_cache_lock:
+                for index, item in enumerate(items):
+                    cache_key = (model_name, item["chunk_id"] + ":" + hashlib.sha256(passages[index].encode("utf-8")).hexdigest())
+                    vector = self._embedding_cache.get(cache_key)
+                    vectors.append(vector)
+                    if vector is None:
+                        missing_indexes.append(index)
+            if missing_indexes:
+                encoded = backend.encode([passages[index] for index in missing_indexes], query=False)
+                with self._embedding_cache_lock:
+                    for index, vector in zip(missing_indexes, encoded):
+                        cache_key = (model_name, items[index]["chunk_id"] + ":" + hashlib.sha256(passages[index].encode("utf-8")).hexdigest())
+                        self._embedding_cache[cache_key] = vector
+                        vectors[index] = vector
+            query_vector = backend.encode([query], query=True)[0]
+            return [sum(left * right for left, right in zip(query_vector, vector or [])) for vector in vectors]
+        except Exception:
+            # Retrieval is deliberately fail-open: a corrupt or unavailable
+            # model must never take down the real-time dialogue path.
+            return None
+
+    @staticmethod
+    def _rank_map(scores: list[float], candidate_count: int = 20) -> dict[int, int]:
+        ranked = sorted(range(len(scores)), key=lambda index: scores[index], reverse=True)
+        return {index: rank for rank, index in enumerate(ranked[:candidate_count], start=1) if scores[index] > 0}
+
+    def retrieval_status(self) -> dict[str, Any]:
+        backend = self.embedding_backend
+        semantic = bool(getattr(backend, "available", False))
+        return {
+            "mode": "bm25_bge_rrf" if semantic else "bm25",
+            "embedding_model": getattr(backend, "model_name", None) if semantic else None,
+            "embedding_error": getattr(backend, "error", "") or None,
+        }
+
+    def warmup_knowledge_embeddings(self) -> dict[str, Any]:
+        """Load the encoder and cache every published contextual chunk."""
+        status = self.retrieval_status()
+        if status["mode"] == "bm25":
+            return {**status, "warmed_chunks": 0}
         with self.session() as db:
-            try:
-                rows = db.execute(
-                    """
-                    SELECT k.* FROM knowledge_fts f
-                    JOIN knowledge_chunks k ON k.chunk_id = f.chunk_id
-                    WHERE knowledge_fts MATCH ? AND k.character_id = ? AND k.status = 'published'
-                    LIMIT 80
-                    """,
-                    (self._fts_query(terms), character_id),
+            character_ids = [
+                row["character_id"]
+                for row in db.execute(
+                    "SELECT DISTINCT character_id FROM knowledge_chunks WHERE status = 'published'"
                 ).fetchall()
-            except sqlite3.OperationalError:
-                rows = []
-            # A lexical fallback preserves useful behaviour for Chinese queries
-            # that have no exact phrase hit in the FTS tokenizer.
-            if not rows:
+            ]
+        warmed = 0
+        for character_id in character_ids:
+            with self.session() as db:
                 rows = db.execute(
                     "SELECT * FROM knowledge_chunks WHERE character_id = ? AND status = 'published'",
                     (character_id,),
                 ).fetchall()
-        ranked = []
+            items = []
+            for row in rows:
+                item = dict(row)
+                item["topics"] = json.loads(item.pop("topics_json"))
+                items.append(item)
+            character = self.get_character(character_id)
+            passages = [self._contextual_passage(character, item) for item in items]
+            scores = self._semantic_scores("人物生平与作品", items, passages)
+            if scores is not None:
+                warmed += len(items)
+        return {**self.retrieval_status(), "warmed_chunks": warmed}
+
+    def search_knowledge(self, character_id: str, query: str, limit: int = 6) -> list[dict[str, Any]]:
+        character_id = self.resolve_knowledge_character_id(character_id)
+        with self.session() as db:
+            rows = db.execute(
+                "SELECT * FROM knowledge_chunks WHERE character_id = ? AND status = 'published'",
+                (character_id,),
+            ).fetchall()
+        character = self.get_character(character_id)
+        display_name = character.get("display_name", "") if character else ""
+        expanded_query = f"{display_name} {query}" if display_name and display_name not in query else query
+        items: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
             topics = json.loads(item.pop("topics_json"))
-            title_score = self._lexical_score(item["title"], terms)
-            topic_score = self._lexical_score(" ".join([item["keywords"], *topics]), terms)
-            body_score = self._lexical_score(item["text"], terms)
-            score = 0.50 * body_score + 0.35 * title_score + 0.15 * topic_score
-            if score >= 0.025:
-                item["topics"] = topics
-                item["score"] = round(score, 4)
-                ranked.append(item)
-        ranked.sort(key=lambda item: (item["score"], item["evidence_level"] == "A"), reverse=True)
+            item["topics"] = topics
+            items.append(item)
+        if not items:
+            return []
+        passages = [self._contextual_passage(character, item) for item in items]
+        # Character identity is useful context for a pronoun-heavy embedding
+        # query, but adding it to BM25 would make every chunk look like a hit.
+        lexical_scores = self._bm25_scores(query, passages)
+        semantic_scores = self._semantic_scores(expanded_query, items, passages)
+        lexical_ranks = self._rank_map(lexical_scores)
+        semantic_ranks = self._rank_map(semantic_scores or [])
+        min_semantic = float(os.getenv("RAG_MIN_SEMANTIC_SCORE", "0.48"))
+        ranked: list[dict[str, Any]] = []
+        for index, item in enumerate(items):
+            lexical = lexical_scores[index]
+            semantic = semantic_scores[index] if semantic_scores else 0.0
+            # Reciprocal-rank fusion is stable across BM25 and embedding score
+            # scales. Evidence grade is only a tie-breaker, never a relevance
+            # substitute.
+            fusion = 0.0
+            if index in lexical_ranks:
+                fusion += 1.0 / (60 + lexical_ranks[index])
+            if index in semantic_ranks:
+                fusion += 1.0 / (60 + semantic_ranks[index])
+            exact_title = item["title"] in query or any(
+                len(keyword) >= 3 and keyword in query for keyword in item["keywords"].split()
+            )
+            if exact_title:
+                fusion += 0.018
+            if lexical <= 0 and (not semantic_scores or semantic < min_semantic):
+                continue
+            candidate = dict(item)
+            candidate["score"] = round(fusion, 5)
+            candidate["retrieval"] = {
+                "bm25": round(lexical, 4),
+                "semantic": round(semantic, 4) if semantic_scores else None,
+                "exact": exact_title,
+                "mode": "hybrid" if semantic_scores else "lexical",
+            }
+            ranked.append(candidate)
+        ranked.sort(
+            key=lambda item: (
+                item["score"],
+                item["retrieval"]["semantic"] or 0.0,
+                item["evidence_level"] == "A",
+            ),
+            reverse=True,
+        )
         # Do not spend the limited prompt budget on repeated excerpts from one
         # source when independent sources are available.
         selected: list[dict[str, Any]] = []
@@ -474,7 +654,7 @@ class RagStore:
         scoped_session_id = self._session_key(tenant_id, character_id, user_id, session_id)
         with self.session() as db:
             existing = db.execute(
-                "SELECT recent_turns_json FROM conversation_states WHERE session_id = ? AND tenant_id = ? AND character_id = ? AND user_id = ?",
+                "SELECT recent_turns_json, rolling_summary FROM conversation_states WHERE session_id = ? AND tenant_id = ? AND character_id = ? AND user_id = ?",
                 (scoped_session_id, tenant_id, character_id, user_id),
             ).fetchone()
             # Read one legacy row only from the same scope, then migrate it to
@@ -482,7 +662,7 @@ class RagStore:
             # closing the old primary-key collision path.
             if not existing:
                 existing = db.execute(
-                    "SELECT recent_turns_json FROM conversation_states WHERE session_id = ? AND tenant_id = ? AND character_id = ? AND user_id = ?",
+                    "SELECT recent_turns_json, rolling_summary FROM conversation_states WHERE session_id = ? AND tenant_id = ? AND character_id = ? AND user_id = ?",
                     (session_id, tenant_id, character_id, user_id),
                 ).fetchone()
             turns = json.loads(existing["recent_turns_json"]) if existing else []
@@ -490,13 +670,20 @@ class RagStore:
             turns = turns[-12:]
             db.execute(
                 """
-                INSERT INTO conversation_states(session_id, tenant_id, character_id, user_id, recent_turns_json, active_topic, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO conversation_states(
+                    session_id, tenant_id, character_id, user_id, recent_turns_json,
+                    active_topic, updated_at, rolling_summary, summary_updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     recent_turns_json=excluded.recent_turns_json,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    rolling_summary=COALESCE(conversation_states.rolling_summary, excluded.rolling_summary)
                 """,
-                (scoped_session_id, tenant_id, character_id, user_id, _json(turns), None, utc_now()),
+                (
+                    scoped_session_id, tenant_id, character_id, user_id, _json(turns), None,
+                    utc_now(), existing["rolling_summary"] if existing else "", None,
+                ),
             )
 
     def get_session_turns(self, tenant_id: str, character_id: str, user_id: str, session_id: str) -> list[dict[str, str]]:
@@ -518,6 +705,46 @@ class RagStore:
                     (session_id, tenant_id, character_id, user_id),
                 ).fetchone()
         return json.loads(row["recent_turns_json"]) if row else []
+
+    def get_session_summary(self, tenant_id: str, character_id: str, user_id: str, session_id: str) -> str:
+        """Read the compact, session-scoped short-term memory.
+
+        It intentionally has the same isolation and legacy-migration path as
+        ``get_session_turns``.  Raw turns remain an audit/summary input, never
+        the reconnect payload consumed by the live LLM.
+        """
+        scoped_session_id = self._session_key(tenant_id, character_id, user_id, session_id)
+        with self.session() as db:
+            row = db.execute(
+                """
+                SELECT rolling_summary FROM conversation_states
+                WHERE session_id = ? AND tenant_id = ? AND character_id = ? AND user_id = ?
+                """,
+                (scoped_session_id, tenant_id, character_id, user_id),
+            ).fetchone()
+            if not row:
+                row = db.execute(
+                    """
+                    SELECT rolling_summary FROM conversation_states
+                    WHERE session_id = ? AND tenant_id = ? AND character_id = ? AND user_id = ?
+                    """,
+                    (session_id, tenant_id, character_id, user_id),
+                ).fetchone()
+        return str(row["rolling_summary"] or "") if row else ""
+
+    def set_session_summary(
+        self, tenant_id: str, character_id: str, user_id: str, session_id: str, summary: str
+    ) -> None:
+        scoped_session_id = self._session_key(tenant_id, character_id, user_id, session_id)
+        with self.session() as db:
+            db.execute(
+                """
+                UPDATE conversation_states
+                SET rolling_summary = ?, summary_updated_at = ?, updated_at = ?
+                WHERE session_id = ? AND tenant_id = ? AND character_id = ? AND user_id = ?
+                """,
+                (summary, utc_now(), utc_now(), scoped_session_id, tenant_id, character_id, user_id),
+            )
 
     @staticmethod
     def _memory_dict(row: sqlite3.Row) -> dict[str, Any]:

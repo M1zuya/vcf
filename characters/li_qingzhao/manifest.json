@@ -1,18 +1,69 @@
 {
   "schema_version": 1,
   "id": "li_qingzhao",
-  "ready": false,
+  "ready": true,
   "ui": {
     "name": "李清照",
     "title": "易安居士",
-    "description": "待填充声音、待机视频、人设与知识后启用。",
+    "description": "已具备人物提示词、可追溯 RAG 知识、隔离记忆与已验证的静音视频；仍待声纹与说话素材后启用。",
     "greeting": ""
   },
-  "runtime": { "legacy_runtime": false, "prompt_file": "persona.md" },
-  "knowledge": { "namespace": "li_qingzhao_v1" },
+  "runtime": {
+    "legacy_runtime": false,
+    "prompt_file": "persona.md",
+    "style_examples_file": "style_examples.json"
+  },
+  "knowledge": {
+    "namespace": "li_qingzhao_verified_v1"
+  },
   "assets": {
     "voice_reference": "voice/reference.wav",
-    "idle_video": "video/idle_loop.mp4",
-    "wav2lip_profile": "video/wav2lip_profile.json"
+    "idle_video": "video/idle/5_修改-1.mp4",
+    "idle_videos": [
+      "video/idle/5_修改-1.mp4",
+      "video/idle/7_修改-1.mp4",
+      "video/idle/8_修改-1.mp4",
+      "video/idle/8_修改-1-副本.mp4",
+      "video/idle/8_修改-1-副本-2.mp4",
+      "video/idle/8_修改-1-副本-3.mp4",
+      "video/idle/8_修改-1-副本-4.mp4",
+      "video/idle/8_修改-1-副本-5.mp4",
+      "video/idle/9_导出-1.mp4",
+      "video/idle/10_修改-1.mp4",
+      "video/idle/11_修改-1.mp4",
+      "video/idle/12_修改-1.mp4",
+      "video/idle/12_修改-1-副本.mp4",
+      "video/idle/13_修改-1.mp4",
+      "video/idle/14_修改-1-1.mp4",
+      "video/idle/15_修改-1.mp4",
+      "video/idle/16_修改-1.mp4"
+    ],
+    "talk_videos": [
+      "video/talk/5_修改-1.mp4",
+      "video/talk/7_修改-1.mp4",
+      "video/talk/8_修改-1.mp4",
+      "video/talk/8_修改-1-副本.mp4",
+      "video/talk/8_修改-1-副本-2.mp4",
+      "video/talk/8_修改-1-副本-3.mp4",
+      "video/talk/8_修改-1-副本-4.mp4",
+      "video/talk/8_修改-1-副本-5.mp4",
+      "video/talk/9_导出-1.mp4",
+      "video/talk/10_修改-1.mp4",
+      "video/talk/11_修改-1.mp4",
+      "video/talk/12_修改-1.mp4",
+      "video/talk/12_修改-1-副本.mp4",
+      "video/talk/13_修改-1.mp4",
+      "video/talk/14_修改-1-1.mp4",
+      "video/talk/15_修改-1.mp4",
+      "video/talk/16_修改-1.mp4"
+    ],
+    "video_resize_factor": 1.0,
+    "idle_fixed_box": true,
+    "talk_fixed_box": false,
+    "idle_closed_mel_hz": 150.0,
+    "face_compositor": "legacy_full_face",
+    "wav2lip_profile": "video/wav2lip_profile.json",
+    "voice_reference_text": "voice/reference.txt",
+    "voice_source": "voice/source.json"
   }
 }

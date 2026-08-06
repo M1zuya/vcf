@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
+import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -78,9 +80,12 @@ class RagHandler(BaseHTTPRequestHandler):
             self._html(200, Path(__file__).with_name("demo.html").read_bytes())
             return
         if parsed.path == "/health":
+            retrieval = self.store.retrieval_status()
             self._json(200, {
                 "ok": True,
-                "retrieval_mode": "lexical_hybrid_routing",
+                "retrieval_mode": retrieval["mode"],
+                "embedding_model": retrieval["embedding_model"],
+                "embedding_error": retrieval["embedding_error"],
                 "memory_policy": "explicit_consent_required",
             })
             return
@@ -101,7 +106,15 @@ class RagHandler(BaseHTTPRequestHandler):
             if self.path == "/v1/retrieve":
                 valid_request(payload)
                 result = self.orchestrator.retrieve(payload)
-                self._json(200, {"route": result.route, "knowledge": result.knowledge, "memories": result.memories, "latency_ms": result.latency_ms})
+                self._json(200, {
+                    "route": result.route,
+                    "retrieval_query": result.retrieval_query,
+                    "knowledge": result.knowledge,
+                    "memories": result.memories,
+                    "session_summary": result.session_summary,
+                    "recent_turn_count": result.recent_turn_count,
+                    "latency_ms": result.latency_ms,
+                })
                 return
             if self.path == "/v1/chat":
                 valid_request(payload)
@@ -113,6 +126,7 @@ class RagHandler(BaseHTTPRequestHandler):
                 self._sse_start()
                 self._sse_event("retrieval", {
                     "route": response["route"],
+                    "retrieval_query": response["retrieval_query"],
                     "latency_ms": response["latency_ms"],
                     "knowledge_count": len(response["knowledge"]),
                     "memory_count": len(response["memories"]),
@@ -135,7 +149,10 @@ class RagHandler(BaseHTTPRequestHandler):
                 missing = required - payload.keys()
                 if missing:
                     raise ValueError(f"missing fields: {sorted(missing)}")
-                candidate = self.orchestrator.record_turn(payload)
+                # The actual answer has already streamed. Persist the raw turn
+                # immediately, then let the single ordered worker refresh its
+                # compact session summary without extending turn latency.
+                candidate = self.orchestrator.record_turn(payload, defer_summary=True)
                 self._json(200, {"recorded": True, "memory_candidate": candidate})
                 return
             if self.path == "/v1/memories":
@@ -151,6 +168,7 @@ class RagHandler(BaseHTTPRequestHandler):
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
             self._json(400, {"error": str(exc)})
         except Exception:
+            traceback.print_exc()
             self._json(500, {"error": "internal server error"})
 
     def do_DELETE(self) -> None:  # noqa: N802
@@ -174,6 +192,10 @@ def main() -> None:
     args = parser.parse_args()
     store = RagStore(args.db)
     seed_if_empty(store)
+    warmup_started = time.perf_counter()
+    warmup = store.warmup_knowledge_embeddings()
+    warmup["latency_ms"] = round((time.perf_counter() - warmup_started) * 1000, 2)
+    print(f"RAG retrieval ready: {json.dumps(warmup, ensure_ascii=False)}")
     RagHandler.store = store
     RagHandler.orchestrator = DialogueOrchestrator(store)
     server = ThreadingHTTPServer((args.host, args.port), RagHandler)

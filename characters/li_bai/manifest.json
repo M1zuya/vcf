@@ -1,18 +1,61 @@
 {
   "schema_version": 1,
   "id": "li_bai",
-  "ready": false,
+  "ready": true,
   "ui": {
     "name": "李白",
     "title": "诗仙李白",
-    "description": "待填充声音、待机视频、人设与知识后启用。",
+    "description": "已具备人物提示词、可追溯 RAG 知识与隔离记忆；仍待视频资产验收后启用。",
     "greeting": ""
   },
-  "runtime": { "legacy_runtime": false, "prompt_file": "persona.md" },
-  "knowledge": { "namespace": "li_bai_v1" },
+  "runtime": {
+    "legacy_runtime": false,
+    "prompt_file": "persona.md",
+    "style_examples_file": "style_examples.json"
+  },
+  "knowledge": { "namespace": "li_bai_verified_v1" },
   "assets": {
     "voice_reference": "voice/reference.wav",
-    "idle_video": "video/idle_loop.mp4",
-    "wav2lip_profile": "video/wav2lip_profile.json"
+    "idle_video": "video/idle/29_修改-1.mp4",
+    "idle_videos": [
+      "video/idle/29_修改-1.mp4",
+      "video/idle/30_修改-1.mp4",
+      "video/idle/33_修改-1.mp4",
+      "video/idle/33_修改2_循环-1.mp4",
+      "video/idle/33_修改2_循环-2.mp4",
+      "video/idle/33_修改2_循环-3.mp4",
+      "video/idle/33_修改2_循环-4.mp4",
+      "video/idle/33_修改2_循环-5.mp4",
+      "video/idle/34_修改-1.mp4",
+      "video/idle/34_修改2-1.mp4",
+      "video/idle/35_修改-1.mp4",
+      "video/idle/37_修改-1.mp4",
+      "video/idle/39_修改-1.mp4",
+      "video/idle/40_修改-1.mp4"
+    ],
+    "talk_videos": [
+      "video/talk/29_修改-1.mp4",
+      "video/talk/30_修改-1.mp4",
+      "video/talk/33_修改-1.mp4",
+      "video/talk/33_修改2_循环-1.mp4",
+      "video/talk/33_修改2_循环-2.mp4",
+      "video/talk/33_修改2_循环-3.mp4",
+      "video/talk/33_修改2_循环-4.mp4",
+      "video/talk/33_修改2_循环-5.mp4",
+      "video/talk/34_修改-1.mp4",
+      "video/talk/34_修改2-1.mp4",
+      "video/talk/35_修改-1.mp4",
+      "video/talk/37_修改-1.mp4",
+      "video/talk/39_修改-1.mp4",
+      "video/talk/40_修改-1.mp4"
+    ],
+    "video_resize_factor": 1.0,
+    "idle_fixed_box": true,
+    "talk_fixed_box": false,
+    "idle_closed_mel_hz": 150.0,
+    "face_compositor": "legacy_full_face",
+    "wav2lip_profile": "video/wav2lip_profile.json",
+    "voice_reference_text": "voice/reference.txt",
+    "voice_source": "voice/source.json"
   }
 }

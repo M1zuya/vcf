@@ -18,8 +18,10 @@ ASR + TTS 模块（Fish Speech S2 Pro 引擎）
 import os
 import sys
 import time
+import gc
 import re
 import json
+import threading
 from pathlib import Path
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -43,6 +45,12 @@ import scipy.signal as sps
 import torch
 import torchaudio
 import warnings
+
+from asr_ctc_context_bias import (
+    CTCContextDecision,
+    rerank_with_ctc_context,
+    unavailable_decision,
+)
 
 warnings.filterwarnings("ignore")
 
@@ -79,13 +87,18 @@ if hasattr(_ts, 'add_safe_globals'):
 CUDA_AVAILABLE = torch.cuda.is_available() and not os.environ.get("CUDA_VISIBLE_DEVICES", "") == ""
 ASR_DEVICE = os.environ.get("ASR_DEVICE", "cuda:0")
 TTS_DEVICE = os.environ.get("TTS_DEVICE", "cuda:0")
+ASR_CTC_CONTEXT_ENABLED = os.environ.get(
+    "ASR_CTC_CONTEXT_ENABLED", "1"
+).lower() in {"1", "true", "yes", "on"}
+ASR_CTC_NORMAL_MAX_LOSS = float(os.environ.get("ASR_CTC_NORMAL_MAX_LOSS", "3.0"))
+ASR_CTC_REPEAT_MAX_LOSS = float(os.environ.get("ASR_CTC_REPEAT_MAX_LOSS", "5.2"))
 
 # 参考音频路径（用于音色克隆）
 REFERENCE_AUDIO_PATH = os.environ.get("TTS_REF_AUDIO", "").strip() or os.path.join(
     _VCF_ROOT, "reference", "zhongli_reference.wav"
 )
 # 参考文本（与参考音频对应的文本内容）
-REFERENCE_TEXT = "你我既有契约之交，那么凡在契约范围内的事都可同我商量。"
+REFERENCE_TEXT = os.environ.get("TTS_REF_TEXT", "").strip() or "你我既有契约之交，那么凡在契约范围内的事都可同我商量。"
 
 # Fish Speech S2 checkpoint 路径
 S2_CHECKPOINT_PATH = os.environ.get(
@@ -106,6 +119,7 @@ _s2_prompt_tokens = None  # 参考音频编码后的 VQ tokens (torch.Tensor)
 _s2_tail_silence_codes = None  # 一次预编码的真实静音 codec tokens（句尾自然衰减）
 _s2_tail_right_context_codes = 0  # actual available right-context count
 _asr_model = None
+_asr_inference_lock = threading.Lock()
 _tts_ready = False
 _resample_warmed = False
 d_xtts_first_sentence_done = False  # 保持兼容命名
@@ -116,6 +130,10 @@ _tts_inference_warmed = False  # 推理预热是否完成（防止重复预热�
 # _s2_cached_system_len: system prompt 的 token 长度（用于拼接 user text）
 _s2_cached_system_prompt = None
 _s2_cached_system_len = 0
+# Per-character Fish prompt cache.  The TTS model/codec stay shared; changing
+# characters swaps only the already encoded voice prompt and system prefix.
+_s2_voice_caches = {}
+_s2_active_voice_key = None
 
 # CUDA Graph 重新编译检测
 # torch.compile(reduce-overhead) 在遇到新的 tensor shape 时会触发重新编译
@@ -160,7 +178,7 @@ _S2_DIAGNOSTIC_MODE = os.environ.get("FISH_S2_TAIL_DIAG", "0").lower() in {"1", 
 _S2_DIAGNOSTIC_LIMIT = max(0, int(os.environ.get("FISH_S2_TAIL_DIAG_LIMIT", "1")))
 _s2_diag_counter = 0
 _S2_CODEC_TAIL_SILENCE_ENABLED = os.environ.get(
-    "FISH_S2_CODEC_TAIL_SILENCE", "1"
+    "FISH_S2_CODEC_TAIL_SILENCE", "0"
 ).lower() in {"1", "true", "yes", "on"}
 # Terminal zeros provide the decoder's right context.  They are not played as
 # an arbitrary silence: only the first short, naturally-decaying decoder tail
@@ -173,13 +191,13 @@ _S2_CODEC_TAIL_SILENCE_SEC = max(
 # Offline DAC A/B showed four real zero codes are sufficient; 32 does not
 # improve the boundary but costs extra terminal decoding work.
 _S2_CODEC_TAIL_RIGHT_CONTEXT_CODES = max(
-    0, int(os.environ.get("FISH_S2_CODEC_TAIL_RIGHT_CONTEXT_CODES", "4"))
+    0, int(os.environ.get("FISH_S2_CODEC_TAIL_RIGHT_CONTEXT_CODES", "0"))
 )
 # Hold one speech code until the generator emits its true terminal `next`.
 # With the 2048 / 44.1 kHz codec hop this is ~46 ms, isolated to the sentence
 # tail and therefore does not add first-packet latency.
 _S2_CODEC_STREAM_HOLDBACK_CODES = max(
-    0, int(os.environ.get("FISH_S2_CODEC_STREAM_HOLDBACK_CODES", "1"))
+    0, int(os.environ.get("FISH_S2_CODEC_STREAM_HOLDBACK_CODES", "0"))
 )
 # Diagnostic streaming mode: do not decode the newest complete codec batch
 # until the following generator batch (or the terminal `next`) arrives.  This
@@ -194,7 +212,7 @@ _S2_CODEC_DELAY_FINAL_BATCH = os.environ.get(
 # state decay; 20 ms gives margin, while the following audio is noise-floor
 # silence.  This is not a PCM fade.
 _S2_CODEC_TAIL_POST_CONTEXT_SEC = max(
-    0.0, float(os.environ.get("FISH_S2_CODEC_TAIL_POST_CONTEXT_SEC", "0.020"))
+    0.0, float(os.environ.get("FISH_S2_CODEC_TAIL_POST_CONTEXT_SEC", "0.0"))
 )
 
 
@@ -368,10 +386,45 @@ def _init_fish_s2():
     try:
         _s2_codec = load_codec_model(codec_path, device, precision)
         print(f"    ✓ Codec 加载完成 (GPU), 耗时 {time.time() - t0:.1f}s")
-    except torch.cuda.OutOfMemoryError:
-        print(f"    ⚠ GPU 显存不足，使用 CPU 加载...")
-        _s2_codec = load_codec_model(codec_path, "cpu", torch.float32)
-        print(f"    ✓ Codec 加载完成 (CPU), 耗时 {time.time() - t0:.1f}s")
+    except torch.cuda.OutOfMemoryError as first_oom:
+        # A previous backend/media process may still be releasing GPU memory.
+        # Retry once after clearing partial allocations.  Silently moving the
+        # realtime DAC decoder to CPU is not a valid production fallback: it
+        # makes TTS slower than playback, drains the Wav2Lip/RTC runway and
+        # freezes the avatar for 0.5-3 seconds between speech segments.
+        _s2_codec = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        time.sleep(0.5)
+        try:
+            _s2_codec = load_codec_model(codec_path, device, precision)
+            print(
+                f"    ✓ Codec GPU 重试加载完成, 耗时 {time.time() - t0:.1f}s",
+                flush=True,
+            )
+        except torch.cuda.OutOfMemoryError as retry_oom:
+            _s2_codec = None
+            gc.collect()
+            torch.cuda.empty_cache()
+            allow_cpu_codec = os.environ.get(
+                "FISH_S2_ALLOW_CPU_CODEC", "0"
+            ).strip().lower() in {"1", "true", "yes", "on"}
+            if not allow_cpu_codec:
+                free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+                raise RuntimeError(
+                    "Fish-S2 realtime startup refused CPU Codec fallback: "
+                    f"GPU free={free_bytes / 2**30:.2f}GiB/"
+                    f"{total_bytes / 2**30:.2f}GiB. Stop stale TTS/media "
+                    "processes and restart; set FISH_S2_ALLOW_CPU_CODEC=1 "
+                    "only for offline diagnostics."
+                ) from retry_oom
+            print(
+                "    ⚠ FISH_S2_ALLOW_CPU_CODEC=1: 使用 CPU Codec；"
+                "该模式不满足实时视频连续性要求",
+                flush=True,
+            )
+            _s2_codec = load_codec_model(codec_path, "cpu", torch.float32)
+            print(f"    ✓ Codec 加载完成 (CPU), 耗时 {time.time() - t0:.1f}s")
 
     # Do this during warmup, never on the live sentence-completion path.
     _s2_tail_silence_codes = None
@@ -796,7 +849,7 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
     加速手段：
     - torch.compile(reduce-overhead) on _s2_decode_fn
     - TF32 + Flash Attention + cudnn.benchmark + expandable_segments
-    - 自适应延迟解码：首包 2 chunk、后续 8 chunk 批量解码
+    - 自适应延迟解码：首包 1 chunk、后续 2 chunk 批量解码
     - stream_every=4 减少 Python yield 开销
     """
     global d_xtts_first_sentence_done, _s2_first_compile_done, _s2_tail_right_context_codes
@@ -811,11 +864,15 @@ def _fish_s2_stream_tts(text: str, use_reference: bool = True):
     sentences = [text]
 
     # Realtime profile: keep the first packet early and avoid large bursty codec
-    # batches.  The old 3/8 thresholds improved average throughput but created
-    # visible starvation whenever one batch was slow.
+    # batches.  The 2026-08-04 isolated matrix and stability tests selected 1/2:
+    # one chunk for the first packet and two chunks for steady-state decoding.
     STREAM_EVERY = int(os.environ.get("FISH_S2_STREAM_EVERY", "4"))
-    DECODE_EVERY_N = int(os.environ.get("FISH_S2_DECODE_EVERY_N", "8"))
-    FIRST_CHUNK_THRESHOLD = int(os.environ.get("FISH_S2_FIRST_CHUNK_THRESHOLD", "3"))
+    DECODE_EVERY_N = int(os.environ.get("FISH_S2_DECODE_EVERY_N", "2"))
+    # Four codec codes arrive per semantic streaming chunk.  One chunk produces
+    # about 232 ms of first-packet audio; two steady chunks produce about 372 ms.
+    # The measured chain's initial video preparation window exceeds the 12 ms
+    # minimum buffer required by the 4/8-code stability run.
+    FIRST_CHUNK_THRESHOLD = int(os.environ.get("FISH_S2_FIRST_CHUNK_THRESHOLD", "1"))
     CODEC_MODE = os.environ.get("FISH_S2_CODEC_MODE", "window").lower()
     CODEC_CONTEXT_CODES = _estimate_dac_decoder_left_context_codes(_s2_codec)
     CODEC_OVERLAP_CODES = int(
@@ -1272,13 +1329,79 @@ def warmup_tts_inference():
 # 预热接口（保持与原有接口兼容）
 # ============================================================
 
-def warmup_tts_for_serve(ref_audio: str | None = None) -> None:
+def _voice_cache_key(ref_audio: str, ref_text: str) -> tuple[str, str]:
+    return (os.path.realpath(ref_audio), ref_text.strip())
+
+
+def select_tts_voice(ref_audio: str, ref_text: str, voice_id: str = "default") -> None:
+    """Activate one cached Fish-S2 reference voice without reloading models.
+
+    The worker is single-threaded, so changing the active prompt immediately
+    before a sentence is safe.  Audio codes and the encoded system prefix are
+    cached per role, avoiding reference-DAC work on every sentence.
+    """
+    global REFERENCE_AUDIO_PATH, REFERENCE_TEXT, _s2_prompt_tokens
+    global _s2_cached_system_prompt, _s2_cached_system_len, _s2_active_voice_key
+
+    if not ref_audio or not os.path.isfile(ref_audio):
+        raise FileNotFoundError(f"TTS reference audio missing for {voice_id}: {ref_audio}")
+    if not ref_text or not ref_text.strip():
+        raise ValueError(f"TTS reference transcript missing for {voice_id}")
+    if _s2_model is None or _s2_codec is None:
+        raise RuntimeError("Fish-S2 is not initialized")
+
+    key = _voice_cache_key(ref_audio, ref_text)
+    cache = _s2_voice_caches.get(key)
+    if cache is None:
+        from fish_speech.models.text2semantic.inference import encode_audio
+        started = time.time()
+        codec_device = next(_s2_codec.parameters()).device
+        cache = {
+            "tokens": encode_audio(ref_audio, _s2_codec, codec_device).cpu(),
+            "system": None,
+            "system_len": 0,
+        }
+        _s2_voice_caches[key] = cache
+        print(
+            f"[tts_voice_cached] role={voice_id} tokens={tuple(cache['tokens'].shape)} "
+            f"encode_ms={(time.time() - started) * 1000:.1f}",
+            flush=True,
+        )
+
+    if _s2_active_voice_key == key:
+        return
+
+    REFERENCE_AUDIO_PATH = ref_audio
+    REFERENCE_TEXT = ref_text.strip()
+    _s2_prompt_tokens = cache["tokens"]
+    if cache["system"] is None:
+        _s2_cached_system_prompt = None
+        _s2_cached_system_len = 0
+        _build_system_prompt_cache(TTS_DEVICE if "cuda" in TTS_DEVICE else "cpu")
+        cache["system"] = _s2_cached_system_prompt
+        cache["system_len"] = _s2_cached_system_len
+    else:
+        _s2_cached_system_prompt = cache["system"]
+        _s2_cached_system_len = cache["system_len"]
+    _s2_active_voice_key = key
+    print(f"[tts_voice_selected] role={voice_id}", flush=True)
+
+
+def warmup_tts_for_serve(
+    ref_audio: str | None = None,
+    ref_text: str | None = None,
+    voice_id: str = "default",
+) -> None:
     """TTS 预热入口（在子进程中调用）"""
-    global REFERENCE_AUDIO_PATH, _tts_ready, _s2_model, _s2_codec, _s2_prompt_tokens, _s2_tail_silence_codes, _s2_tail_right_context_codes
+    global REFERENCE_AUDIO_PATH, REFERENCE_TEXT, _tts_ready, _s2_model, _s2_codec, _s2_prompt_tokens, _s2_tail_silence_codes, _s2_tail_right_context_codes
     global _s2_cached_system_prompt, _s2_cached_system_len
+    global _s2_active_voice_key
 
     if _tts_ready:
-        print("TTS 已预热，跳过重复预热")
+        if ref_audio:
+            select_tts_voice(ref_audio, ref_text or REFERENCE_TEXT, voice_id)
+        else:
+            print("TTS 已预热，跳过重复预热")
         return
 
     _tts_ready = False
@@ -1292,6 +1415,8 @@ def warmup_tts_for_serve(ref_audio: str | None = None) -> None:
 
     if ref_audio:
         REFERENCE_AUDIO_PATH = ref_audio
+    if ref_text:
+        REFERENCE_TEXT = ref_text.strip()
 
     print("=" * 60)
     print("TTS 预热（引擎: Fish Speech S2 Pro）")
@@ -1299,6 +1424,15 @@ def warmup_tts_for_serve(ref_audio: str | None = None) -> None:
 
     t0 = time.perf_counter()
     _init_fish_s2()
+    if _s2_prompt_tokens is not None:
+        key = _voice_cache_key(REFERENCE_AUDIO_PATH, REFERENCE_TEXT)
+        _s2_voice_caches[key] = {
+            "tokens": _s2_prompt_tokens,
+            "system": _s2_cached_system_prompt,
+            "system_len": _s2_cached_system_len,
+        }
+        _s2_active_voice_key = key
+        print(f"[tts_voice_cached] role={voice_id} startup=true", flush=True)
     _warmup_resample()
     _tts_ready = True
     print(f"预热完成，总耗时 {time.perf_counter() - t0:.2f}s")
@@ -1347,21 +1481,8 @@ def _init_asr() -> None:
     print("  ✓ ASR 就绪")
 
 
-def asr(audio_path: str) -> str:
-    """ASR 识别：将音频文件转为文本"""
-    if _asr_model is None:
-        _init_asr()
-
-    res = _asr_model.generate(
-        input=audio_path,
-        cache={},
-        language="auto",
-        use_itn=True,
-        batch_size_s=60,
-        merge_vad=True,
-        merge_length_s=15,
-    )
-
+def _asr_result_text(res) -> str:
+    """Extract clean user text from FunASR's version-dependent result shape."""
     text = ""
     if isinstance(res, list) and len(res) > 0:
         if isinstance(res[0], dict) and "text" in res[0]:
@@ -1374,10 +1495,83 @@ def asr(audio_path: str) -> str:
         text = res["text"]
     else:
         text = str(res)
-
     text = re.sub(r"<\|.*?\|>", "", text)
     text = re.sub(r"<.*?>", "", text)
     return text.strip()
+
+
+def asr(
+    audio_path: str,
+    context_text: str = "",
+    return_context_decision: bool = False,
+):
+    """Recognize speech and optionally apply CTC-backed context biasing.
+
+    The default return value remains a string.  Callers requesting decision
+    metadata receive ``(text, CTCContextDecision)``.
+    """
+    if _asr_model is None:
+        _init_asr()
+
+    captures = []
+    capture_enabled = bool(context_text) and ASR_CTC_CONTEXT_ENABLED
+    core_ctc = getattr(getattr(_asr_model, "model", None), "ctc", None)
+    original_log_softmax = getattr(core_ctc, "log_softmax", None)
+
+    with _asr_inference_lock:
+        if capture_enabled and callable(original_log_softmax):
+            def capture_log_softmax(values):
+                log_probs = original_log_softmax(values)
+                captures.append(log_probs.detach())
+                return log_probs
+
+            core_ctc.log_softmax = capture_log_softmax
+        try:
+            res = _asr_model.generate(
+                input=audio_path,
+                cache={},
+                language="auto",
+                use_itn=True,
+                batch_size_s=60,
+                merge_vad=True,
+                merge_length_s=15,
+            )
+        finally:
+            if capture_enabled and callable(original_log_softmax):
+                core_ctc.log_softmax = original_log_softmax
+
+    raw_text = _asr_result_text(res)
+    if not return_context_decision and not context_text:
+        return raw_text
+
+    if context_text and not ASR_CTC_CONTEXT_ENABLED:
+        decision = unavailable_decision(raw_text, "ctc_context_disabled")
+    elif not context_text:
+        decision = unavailable_decision(raw_text, "no_recent_assistant_context")
+    elif not callable(original_log_softmax):
+        decision = unavailable_decision(raw_text, "ctc_capture_unsupported")
+    elif len(captures) != 1:
+        decision = unavailable_decision(raw_text, f"ctc_capture_count:{len(captures)}")
+    else:
+        # SenseVoice reserves the first four CTC positions for language,
+        # emotion, event and text-normalisation tags.  They are not speech.
+        speech_log_probs = captures[0][0, 4:, :]
+        tokenizer = _asr_model.kwargs.get("tokenizer")
+        if tokenizer is None or speech_log_probs.shape[0] == 0:
+            decision = unavailable_decision(raw_text, "ctc_metadata_unavailable")
+        else:
+            decision = rerank_with_ctc_context(
+                raw_text,
+                context_text,
+                speech_log_probs,
+                tokenizer,
+                normal_max_loss_per_token=ASR_CTC_NORMAL_MAX_LOSS,
+                repeated_max_loss_per_token=ASR_CTC_REPEAT_MAX_LOSS,
+            )
+
+    if return_context_decision:
+        return decision.text, decision
+    return decision.text
 
 
 # ============================================================

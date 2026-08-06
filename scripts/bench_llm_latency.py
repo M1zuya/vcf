@@ -23,8 +23,11 @@ CASES = [
 ]
 
 TARGETS = [
-    ("ollama-qwen7b", "http://127.0.0.1:11435/v1/chat/completions", "qwen:7b"),
-    ("vllm-qwen25-7b", "http://127.0.0.1:18081/v1/chat/completions", "qwen2.5-7b-instruct"),
+    (
+        "vllm-qwen3-30b-a3b-instruct-2507-fp8",
+        "http://127.0.0.1:18082/v1/chat/completions",
+        "qwen3-30b-a3b-instruct-2507-fp8",
+    ),
 ]
 
 

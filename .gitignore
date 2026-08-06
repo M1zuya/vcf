@@ -128,3 +128,13 @@ character_rag/**/*.sqlite
 
 # One-off Wav2Lip comparison scripts; retain the production server only.
 wav2lip384x384/codex_test_*.py
+
+# Local Codex scratch space and one-off transfer/test helpers
+.codex_*
+codex_*.log.*
+codex_tests_*.py
+
+# Local deployment credentials and character media assets
+turnserver.conf
+characters/*/video/
+characters/*/voice/

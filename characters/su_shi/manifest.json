@@ -10,7 +10,8 @@
   },
   "runtime": {
     "legacy_runtime": false,
-    "prompt_file": "persona.md"
+    "prompt_file": "persona.md",
+    "style_examples_file": "style_examples.json"
   },
   "knowledge": {
     "namespace": "su_shi_v1"
